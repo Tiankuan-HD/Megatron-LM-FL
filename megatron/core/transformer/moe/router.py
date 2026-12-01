@@ -27,6 +27,7 @@ from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 ######## FlagScale Begin ########
+from megatron.plugin.decorators import overridable
 from megatron.plugin.platform import get_platform
 
 cur_platform = get_platform()
@@ -325,6 +326,11 @@ class TopKRouter(Router):
                 return True
         return False
 
+    @overridable
+    def _use_aux_loss_fusion(self) -> bool:
+        """Return whether to fuse auxiliary scoring and load-balancing loss."""
+        return self.config.moe_router_fusion
+
     def _apply_aux_loss(
         self,
         probs: torch.Tensor,
@@ -353,7 +359,7 @@ class TopKRouter(Router):
             topk=self.topk,
             num_experts=self.config.num_moe_experts,
             moe_aux_loss_coeff=aux_loss_coeff,
-            fused=self.config.moe_router_fusion,
+            fused=self._use_aux_loss_fusion(),
         )
         probs = self.attach_and_log_load_balancing_loss(
             probs,
@@ -405,7 +411,7 @@ class TopKRouter(Router):
                 topk=self.topk,
                 num_experts=self.config.num_moe_experts,
                 moe_aux_loss_coeff=seq_aux_loss_coeff,
-                fused=self.config.moe_router_fusion,
+                fused=self._use_aux_loss_fusion(),
             )
             / bsz
         )
@@ -453,7 +459,7 @@ class TopKRouter(Router):
             topk=self.topk,
             num_experts=self.config.num_moe_experts,
             moe_aux_loss_coeff=global_aux_loss_coeff,
-            fused=self.config.moe_router_fusion,
+            fused=self._use_aux_loss_fusion(),
         )
         probs = self.attach_and_log_load_balancing_loss(
             probs,
@@ -748,7 +754,7 @@ class TopKRouter(Router):
                 logits,
                 self.topk,
                 self.score_function,
-                fused=self.config.moe_router_fusion,
+                fused=self._use_aux_loss_fusion(),
                 padding_mask=padding_mask,
             )
             probs = self._apply_aux_loss(
