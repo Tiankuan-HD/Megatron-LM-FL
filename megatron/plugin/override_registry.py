@@ -358,6 +358,13 @@ register(
 )
 
 
+register(
+    target="megatron.core.transformer.moe.router.TopKRouter._use_aux_loss_fusion",
+    impl="megatron.plugin.Ascend.transformer.moe.router.use_aux_loss_fusion",
+    vendor="npu",
+)
+
+
 # Ascend expert-parallel communication/computation fusion.
 register(
     target="megatron.core.transformer.moe.moe_layer.MoELayer.compute_experts",
