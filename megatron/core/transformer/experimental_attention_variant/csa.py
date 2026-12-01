@@ -1650,6 +1650,12 @@ class CompressedSparseAttention(MegatronModule):
             cu_seqlens_unpadded=cu_seqlens_q_unpadded,
             output_alignment=backend.topk_alignment(),
         )
+        backend_kwargs = {}
+        if getattr(backend, "uses_document_layout", False):
+            backend_kwargs["document_layout"] = (
+                cu_seqlens, cu_seqlens_q_unpadded, global_start, d_window, self.window_size,
+                ratio, cu_seqlens_compressed, seq_to_rank_row, compressed_topk,
+            )
         if use_indexer_loss:
             # ---- Step 7a: indexer-loss path ----------------------------------
             k_indexer_for_loss = k_indexer_rank_major
@@ -1694,6 +1700,7 @@ class CompressedSparseAttention(MegatronModule):
                 compressed_kv_rs_state,
                 self.window_size,
                 kv_reconstruction_parts,
+                **backend_kwargs,
             )
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                 loss=indexer_loss,
@@ -1714,6 +1721,7 @@ class CompressedSparseAttention(MegatronModule):
             topk_length=topk_length,
             kv_reconstruction_parts=kv_reconstruction_parts,
             q_padding_mask=q_padding_mask,
+            **backend_kwargs,
         )
         if training_with_grad and indexer is not None:
             # Zero loss or a pack without compressed keys still needs explicit

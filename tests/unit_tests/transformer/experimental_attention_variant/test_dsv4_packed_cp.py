@@ -523,12 +523,12 @@ def test_packed_backend_non_npu_preserves_upstream_operators():
 def test_ascend_rope_delegates_implicit_sharded_positions(device, cp_size):
     from unittest.mock import Mock
 
-    from megatron.plugin.Ascend.transformer.experimental_attention_variant import csa
+    from megatron.plugin.Ascend.fusions.mla_rope import apply_dsv4_rope
 
     operation = Mock()
     t = SimpleNamespace(device=SimpleNamespace(type=device))
     inputs = (t, object(), object(), 32, 64, object(), 2, cp_size, False, True, True, None)
-    result = csa.apply_dsv4_rope(operation, *inputs)
+    result = apply_dsv4_rope(operation, *inputs)
     operation.assert_called_once_with(*inputs)
     assert result is operation.return_value
 

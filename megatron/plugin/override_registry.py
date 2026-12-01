@@ -353,7 +353,7 @@ register(
 
 register(
     target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.apply_dsv4_rope",
-    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.apply_dsv4_rope",
+    impl="megatron.plugin.Ascend.fusions.mla_rope.apply_dsv4_rope",
     vendor="npu",
 )
 
