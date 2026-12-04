@@ -60,7 +60,7 @@ _plugin_impl_cache: dict[Callable, Callable] = {}
 _original_impl_cache: set[Callable] = set()
 
 
-def _get_preferred_vendor() -> Optional[str]:
+def _get_preferred_vendor(*, detect_platform: bool = False) -> Optional[str]:
     """Get the preferred override vendor.
 
     ``MG_FL_PREFER`` remains the explicit override selector. When it is unset,
@@ -81,7 +81,7 @@ def _get_preferred_vendor() -> Optional[str]:
     try:
         from megatron.plugin.platform import platform_manager
 
-        platform = platform_manager.cur_platform
+        platform = platform_manager.get_platform() if detect_platform else platform_manager.cur_platform
         if platform is not None:
             # platform_name(), not device_name(): override_registry entries are
             # keyed by vendor ('kunlunxin'), while device_name() is the torch
@@ -193,7 +193,7 @@ def get_override_method(method_key: str) -> Optional[Callable]:
         The override method if available, None otherwise
     """
     if method_key in _vendor_match_targets:
-        vendor = _get_preferred_vendor()
+        vendor = _get_preferred_vendor(detect_platform=True)
         eager = _plugin_registry.get(method_key, {})
         lazy = _lazy_registry.get(method_key, {})
         for candidate in (vendor, _DEFAULT_VENDOR):

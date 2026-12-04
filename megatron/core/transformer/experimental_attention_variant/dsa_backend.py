@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -33,6 +32,13 @@ _LOGGER = logging.getLogger(__name__)
 def _is_packed_dsa_kernel_backend(config: TransformerConfig) -> bool:
     """Return whether a platform plugin owns the selected packed DSA backend."""
     return False
+
+
+def _uses_packed_provider(config: TransformerConfig) -> bool:
+    backend = config.dsa_kernel_backend
+    if backend is None or backend == "none" or backend in _BACKEND_MODULE_NAME_BY_BACKEND:
+        return False
+    return _is_packed_dsa_kernel_backend(config)
 
 
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
@@ -110,7 +116,7 @@ def use_fused_dsa_kernels(config: TransformerConfig) -> bool:
     backend = config.attention_backend
     if backend == AttnBackend.unfused or backend == "unfused":
         return False
-    if _is_packed_dsa_kernel_backend(config):
+    if _uses_packed_provider(config):
         # A packed-only provider does not supply the generic fused hooks below.
         return False
     return _get_dsa_kernel_backend(config) != "none"
@@ -321,14 +327,8 @@ __all__ = [
 
 def validate_dsa_kernel_backend(config: TransformerConfig) -> None:
     """Resolve the existing fusion flag and validate only the selected provider."""
-    if config.dsa_kernel_backend == "npu" and "MG_FL_PREFER" not in os.environ:
-        from megatron.plugin.platform import get_platform
-
-        get_platform()
-    if _is_packed_dsa_kernel_backend(config):
+    if _uses_packed_provider(config):
         return
-    if config.dsa_kernel_backend == "npu":
-        raise ValueError("dsa_kernel_backend='npu' requires the Ascend platform override.")
     backend = _get_dsa_kernel_backend(config)
     config.dsa_kernel_backend = backend
     if backend == "none":

@@ -440,10 +440,9 @@ class TransformerConfig(ModelParallelConfig):
     A value greater than 1 enables cross-layer top-k sharing."""
     dsa_indexer_skip_topk_offset: int = 0
     """Layer offset for DSA cross-layer top-k sharing."""
-    dsa_kernel_backend: Literal["none", "triton", "cudnn", "npu"] | None = None
+    dsa_kernel_backend: str | None = None
     """Optional fused DSA kernel backend.
-    The Ascend plugin supports "npu" for the packed DeepSeek V4 indexer.
-    For that backend, disabling apply_dsa_kernel_fusion selects the reference indexer.
+    Platform plugins may provide additional backend names for packed inputs.
     When unset, follows ``apply_dsa_kernel_fusion``: disabled selects ``none``; enabled
     selects ``triton`` on SM90 or ``cudnn`` on SM100+.
     Explicit CUDA backends override the flag.

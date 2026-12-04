@@ -112,6 +112,7 @@ def test_packed_dsa_requires_npu_vendor(monkeypatch, packed_npu_config, preferen
     if preference is not None:
         monkeypatch.setenv("MG_FL_PREFER", preference)
     selected = None if platform is None else Mock(platform_name=lambda: platform)
+    monkeypatch.setattr(platform_manager, "_select_detected_platform", lambda: Mock(platform_name=lambda: "cpu"))
     monkeypatch.setattr(platform_manager, "cur_platform", selected)
 
     assert not dsa_backend._is_packed_dsa_kernel_backend(packed_npu_config)
@@ -121,6 +122,7 @@ def test_packed_dsa_requires_npu_vendor(monkeypatch, packed_npu_config, preferen
 
 def test_packed_dsa_follows_platform_after_initial_lookup(monkeypatch, packed_npu_config):
     monkeypatch.setattr(platform_manager, "cur_platform", None)
+    monkeypatch.setattr(platform_manager, "_select_detected_platform", lambda: Mock(platform_name=lambda: "cpu"))
     assert not dsa_backend._is_packed_dsa_kernel_backend(packed_npu_config)
     assert cp_utils.get_packed_dsa_indexer(packed_npu_config, csa) is csa.indexer_topk
     assert cp_utils.get_packed_dsa_loss(packed_npu_config, csa) is csa.attention_with_loss
@@ -148,8 +150,21 @@ def test_explicit_npu_config_detects_uninitialized_platform(monkeypatch, packed_
 
 def test_explicit_npu_rejects_other_vendor(monkeypatch, packed_npu_config):
     monkeypatch.setenv("MG_FL_PREFER", "cuda")
-    with pytest.raises(ValueError, match="requires the Ascend platform override"):
+    with pytest.raises(ValueError, match="dsa_kernel_backend must be one of"):
         dsa_backend.validate_dsa_kernel_backend(packed_npu_config)
+
+
+@pytest.mark.parametrize("backend", [None, "none", "triton", "cudnn"])
+def test_builtin_dsa_backend_skips_platform_override(monkeypatch, packed_npu_config, backend):
+    monkeypatch.setattr(platform_manager, "cur_platform", None)
+    detect = Mock(side_effect=AssertionError("unexpected platform lookup"))
+    monkeypatch.setattr(platform_manager, "_select_detected_platform", detect)
+    packed_npu_config.dsa_kernel_backend = backend
+    packed_npu_config.apply_dsa_kernel_fusion = False
+    if backend in (None, "none"):
+        dsa_backend.validate_dsa_kernel_backend(packed_npu_config)
+    assert dsa_backend.use_fused_dsa_kernels(packed_npu_config) is (backend in ("triton", "cudnn"))
+    detect.assert_not_called()
 
 
 @pytest.mark.parametrize("lazy", [False, True])
