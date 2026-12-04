@@ -274,16 +274,16 @@ def build_cp_indexer_layout(
     return cu_q_topk, cu_k_topk, q_causal_offsets
 
 
-@overridable
 def get_packed_dsa_indexer(config, backend) -> Callable:
     """Select the DSA Indexer Top-K callable for the packed layout."""
-    return backend.indexer_topk
+    bind = getattr(backend, "get_packed_dsa_indexer", None)
+    return bind(config) if config is not None and bind is not None else backend.indexer_topk
 
 
-@overridable
 def get_packed_dsa_loss(config, backend) -> Callable:
     """Select the packed attention callable that computes Indexer loss."""
-    return backend.attention_with_loss
+    bind = getattr(backend, "get_packed_dsa_loss", None)
+    return bind(config) if config is not None and bind is not None else backend.attention_with_loss
 
 
 def compute_cp_indexer_topk(

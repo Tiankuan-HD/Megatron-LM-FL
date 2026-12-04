@@ -1,22 +1,8 @@
 # Copyright (c) 2026, FlagOS Contributors. All rights reserved.
 
-"""Ascend bindings for the DeepSeek sparse attention indexer."""
-
-from typing import TYPE_CHECKING
+"""Ascend Hadamard rotation for DSA and CSA indexers."""
 
 import torch
-
-if TYPE_CHECKING:
-    from megatron.core.transformer.transformer_config import TransformerConfig
-
-
-def is_packed_dsa_kernel_backend(config: "TransformerConfig") -> bool:
-    """Recognize Ascend's opt-in backend for the packed DeepSeek V4 indexer."""
-    if config.dsa_kernel_backend != "npu":
-        return False
-    if config.experimental_attention_variant != "dsv4_hybrid":
-        raise ValueError("dsa_kernel_backend='npu' supports the packed DeepSeek V4 indexer only.")
-    return True
 
 
 def rotate_activation(x: torch.Tensor) -> torch.Tensor:

@@ -2,6 +2,7 @@
 
 """Ascend operator bindings for DeepSeek V4 packed attention."""
 
+import os
 from functools import lru_cache, partial
 from inspect import signature
 from typing import Callable
@@ -25,20 +26,29 @@ def get_packed_csa_backend(device):
     return csa
 
 
-def get_packed_dsa_indexer(config, backend) -> Callable:
+def is_packed_dsa_kernel_backend(config) -> bool:
+    """Recognize the explicit THD Indexer backend. SBHD retains its existing path."""
+    if config.dsa_kernel_backend != "npu":
+        return False
+    if os.environ.get("MG_FL_PREFER", "npu").strip().lower() != "npu":
+        return False
+    if config.experimental_attention_variant != "dsv4_hybrid":
+        raise ValueError("dsa_kernel_backend='npu' supports the packed DeepSeek V4 indexer only.")
+    return True
+
+
+def get_packed_dsa_indexer(config) -> Callable:
     """Bind the model's fusion choice to the Ascend DSA indexer only."""
-    indexer = backend.indexer_topk
-    if config is None or indexer is not indexer_topk:
-        return indexer
-    return partial(indexer, use_native=_use_native_dsa_indexer(config))
+    if config is None:
+        return indexer_topk
+    return partial(indexer_topk, use_native=_use_native_dsa_indexer(config))
 
 
-def get_packed_dsa_loss(config, backend) -> Callable:
+def get_packed_dsa_loss(config) -> Callable:
     """Bind the model's fusion choice to the packed Indexer loss."""
-    loss = backend.attention_with_loss
-    if config is None or loss is not attention_with_loss:
-        return loss
-    return partial(loss, use_indexer_kl=_use_native_dsa_indexer(config))
+    if config is None:
+        return attention_with_loss
+    return partial(attention_with_loss, use_indexer_kl=_use_native_dsa_indexer(config))
 
 
 def _use_native_dsa_indexer(config) -> bool | None:

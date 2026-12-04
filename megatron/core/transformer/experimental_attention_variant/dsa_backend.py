@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from torch import Tensor
 
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
-from megatron.plugin.decorators import overridable
 
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -28,17 +27,18 @@ _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
 
 
-@overridable
-def _is_packed_dsa_kernel_backend(config: TransformerConfig) -> bool:
-    """Return whether a platform plugin owns the selected packed DSA backend."""
-    return False
-
-
 def _uses_packed_provider(config: TransformerConfig) -> bool:
     backend = config.dsa_kernel_backend
     if backend is None or backend == "none" or backend in _BACKEND_MODULE_NAME_BY_BACKEND:
         return False
-    return _is_packed_dsa_kernel_backend(config)
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+    from megatron.plugin.platform import get_platform
+
+    # Initialize the platform before the existing override caches its first lookup.
+    device = get_platform().device()
+    provider = cp_utils.get_packed_csa_backend(device)
+    recognize = getattr(provider, "is_packed_dsa_kernel_backend", None)
+    return recognize is not None and recognize(config)
 
 
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:

@@ -51,7 +51,6 @@ _plugin_registry: dict[str, dict[str, Callable]] = {}
 # Lazy registry: stores module paths for deferred import
 # Key format: "ClassName.method_name" -> { vendor_name: "full.module.path.func_name" }
 _lazy_registry: dict[str, dict[str, str]] = {}
-_vendor_match_targets: set[str] = set()
 
 # Cache for override methods lookup results
 # _plugin_impl_cache: stores functions that have override methods
@@ -60,7 +59,7 @@ _plugin_impl_cache: dict[Callable, Callable] = {}
 _original_impl_cache: set[Callable] = set()
 
 
-def _get_preferred_vendor(*, detect_platform: bool = False) -> Optional[str]:
+def _get_preferred_vendor() -> Optional[str]:
     """Get the preferred override vendor.
 
     ``MG_FL_PREFER`` remains the explicit override selector. When it is unset,
@@ -81,7 +80,7 @@ def _get_preferred_vendor(*, detect_platform: bool = False) -> Optional[str]:
     try:
         from megatron.plugin.platform import platform_manager
 
-        platform = platform_manager.get_platform() if detect_platform else platform_manager.cur_platform
+        platform = platform_manager.cur_platform
         if platform is not None:
             # platform_name(), not device_name(): override_registry entries are
             # keyed by vendor ('kunlunxin'), while device_name() is the torch
@@ -119,7 +118,7 @@ def register_override_method(method_key: str, implementation: Callable,
     logger.debug(f"Registered override method: {method_key} (vendor={vendor})")
 
 
-def _resolve_lazy_impl(method_key: str, *, vendor: str | None = None) -> Optional[Callable]:
+def _resolve_lazy_impl(method_key: str) -> Optional[Callable]:
     """Resolve a lazy-registered implementation by importing its module.
 
     If the method_key exists in ``_lazy_registry``, select the appropriate
@@ -136,11 +135,9 @@ def _resolve_lazy_impl(method_key: str, *, vendor: str | None = None) -> Optiona
     vendor_map = _lazy_registry[method_key]
 
     # Determine which vendor to load
-    preferred = vendor if vendor is not None else _get_preferred_vendor()
+    preferred = _get_preferred_vendor()
     if preferred and preferred in vendor_map:
         impl_path = vendor_map[preferred]
-    elif method_key in _vendor_match_targets:
-        return None
     elif _DEFAULT_VENDOR in vendor_map:
         impl_path = vendor_map[_DEFAULT_VENDOR]
     elif preferred is None and len(vendor_map) == 1:
@@ -179,9 +176,7 @@ def get_override_method(method_key: str) -> Optional[Callable]:
     """
     Get an override method for a method or function.
 
-    Targets registered with require_vendor_match try the selected vendor, then default.
-
-    Selection priority for other targets:
+    Selection priority:
     1. If MG_FL_PREFER is set and a matching vendor implementation exists, use it.
     2. Otherwise fall back to the "default" vendor.
     3. Otherwise return None.
@@ -192,19 +187,6 @@ def get_override_method(method_key: str) -> Optional[Callable]:
     Returns:
         The override method if available, None otherwise
     """
-    if method_key in _vendor_match_targets:
-        vendor = _get_preferred_vendor(detect_platform=True)
-        eager = _plugin_registry.get(method_key, {})
-        lazy = _lazy_registry.get(method_key, {})
-        for candidate in (vendor, _DEFAULT_VENDOR):
-            if candidate in eager:
-                return eager[candidate]
-            if candidate in lazy:
-                implementation = _resolve_lazy_impl(method_key, vendor=candidate)
-                if implementation is not None:
-                    return implementation
-        return None
-
     vendor_map = _plugin_registry.get(method_key)
     if vendor_map is not None:
         preferred = _get_preferred_vendor()
@@ -415,11 +397,6 @@ def _overridable_func(func):
             method_key = f"{module_name}.{function_name}"
 
         plugin_impl = get_override_method(method_key)
-        if method_key in _vendor_match_targets:
-            # The platform may become known after this call. The registry
-            # caches resolved implementations per vendor.
-            implementation = func if plugin_impl is None else plugin_impl
-            return implementation(*args, **kwargs)
 
         # If not found, try to lazy import the plugin module
         if plugin_impl is None:
@@ -522,9 +499,7 @@ def _target_to_method_key(target: str) -> str:
     return f"{parts[-2]}.{parts[-1]}"
 
 
-def register(
-    target: str, impl: str, vendor: str = _DEFAULT_VENDOR, *, require_vendor_match: bool = False
-) -> None:
+def register(target: str, impl: str, vendor: str = _DEFAULT_VENDOR) -> None:
     """Register an override mapping from target to implementation (lazy).
 
     This is the recommended way to declare overrides. All mappings can be
@@ -542,8 +517,6 @@ def register(
                 "megatron.plugin.distributed.finalize_model_grads._allreduce_embedding_grad"
                 "megatron.plugin.optimizer.optimizer._unscale_main_grads_and_check_for_nan"
         vendor: Vendor name (e.g., "musa", "txda"). Defaults to "default".
-        require_vendor_match: For function targets, require a match with the
-            selected vendor or an explicit default. Otherwise call the original function.
 
     Example::
 
@@ -565,6 +538,4 @@ def register(
     if method_key not in _lazy_registry:
         _lazy_registry[method_key] = {}
     _lazy_registry[method_key][vendor] = impl
-    if require_vendor_match:
-        _vendor_match_targets.add(method_key)
     logger.debug(f"Registered lazy override: {method_key} -> {impl} (vendor={vendor})")
