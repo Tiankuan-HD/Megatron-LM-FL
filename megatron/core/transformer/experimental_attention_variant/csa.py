@@ -1585,6 +1585,7 @@ class CompressedSparseAttention(MegatronModule):
                     indexer.softmax_scale,
                     max_seqlen_q=max_seqlen_q,
                     backend=backend,
+                    config=self.config,
                 )
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
@@ -1672,7 +1673,8 @@ class CompressedSparseAttention(MegatronModule):
                 # Match the reference DSA mean over real query rows. Keep the
                 # scalar on device so padded THD remains CUDA-graph safe.
                 loss_divisor = cu_seqlens_q_unpadded[-1].clamp_min(1)
-            output, indexer_loss = backend.attention_with_loss(
+            attention_with_loss = cp_utils.get_packed_dsa_loss(self.config, backend)
+            output, indexer_loss = attention_with_loss(
                 query,
                 kv_full_thd,
                 self.attn_sink.float(),

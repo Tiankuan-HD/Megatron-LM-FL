@@ -27,6 +27,20 @@ _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
 
 
+def _uses_packed_provider(config: TransformerConfig) -> bool:
+    backend = config.dsa_kernel_backend
+    if backend is None or backend == "none" or backend in _BACKEND_MODULE_NAME_BY_BACKEND:
+        return False
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+    from megatron.plugin.platform import get_platform
+
+    # Initialize the platform before the existing override caches its first lookup.
+    device = get_platform().device()
+    provider = cp_utils.get_packed_csa_backend(device)
+    recognize = getattr(provider, "is_packed_dsa_kernel_backend", None)
+    return recognize is not None and recognize(config)
+
+
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
     """Return the configured DSA kernel backend."""
     backend = config.dsa_kernel_backend
@@ -98,9 +112,12 @@ def _resolve_fused_hook(config: TransformerConfig, hook_name: str):
 
 
 def use_fused_dsa_kernels(config: TransformerConfig) -> bool:
-    """Return whether DSA should attempt optional fused kernels before falling back."""
+    """Return whether to attempt the generic DSA backend hooks."""
     backend = config.attention_backend
     if backend == AttnBackend.unfused or backend == "unfused":
+        return False
+    if _uses_packed_provider(config):
+        # A packed-only provider does not supply the generic fused hooks below.
         return False
     return _get_dsa_kernel_backend(config) != "none"
 
@@ -310,6 +327,8 @@ __all__ = [
 
 def validate_dsa_kernel_backend(config: TransformerConfig) -> None:
     """Resolve the existing fusion flag and validate only the selected provider."""
+    if _uses_packed_provider(config):
+        return
     backend = _get_dsa_kernel_backend(config)
     config.dsa_kernel_backend = backend
     if backend == "none":
