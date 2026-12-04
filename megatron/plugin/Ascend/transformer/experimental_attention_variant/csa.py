@@ -2,13 +2,17 @@
 
 """Ascend operator bindings for DeepSeek V4 packed attention."""
 
+from functools import lru_cache, partial
+from inspect import signature
+from typing import Callable
+
 import torch
 
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
     packed_layout,
 )
-
 
 uses_document_layout = True
 
@@ -21,10 +25,54 @@ def get_packed_csa_backend(device):
     return csa
 
 
+def get_packed_dsa_indexer(config, backend) -> Callable:
+    """Bind the model's fusion choice to the Ascend DSA indexer only."""
+    indexer = backend.indexer_topk
+    if config is None or indexer is not indexer_topk:
+        return indexer
+    return partial(indexer, use_native=_use_native_dsa_indexer(config))
+
+
+def get_packed_dsa_loss(config, backend) -> Callable:
+    """Bind the model's fusion choice to the packed Indexer loss."""
+    loss = backend.attention_with_loss
+    if config is None or loss is not attention_with_loss:
+        return loss
+    return partial(loss, use_indexer_kl=_use_native_dsa_indexer(config))
+
+
+def _use_native_dsa_indexer(config) -> bool | None:
+    if getattr(config, "dsa_kernel_backend", None) != "npu":
+        return None
+    return (
+        config.apply_dsa_kernel_fusion
+        and config.attention_backend not in (AttnBackend.unfused, "unfused")
+    )
+
+
 def _manager():
     from transformer_engine.plugin.core.manager import get_default_manager
 
     return get_default_manager()
+
+
+@lru_cache(maxsize=16)
+def _accepts_indexer_option(implementation, keyword):
+    return keyword in signature(implementation).parameters
+
+
+def _indexer_options(manager, op, layout, keyword, enabled):
+    if enabled is None:
+        return {"document_layout": layout}
+    if _accepts_indexer_option(manager.resolve(op), keyword):
+        return {"document_layout": layout, keyword: enabled}
+    if enabled:
+        raise RuntimeError(
+            f"DSA Indexer fusion requires a TransformerEngine-FL implementation of "
+            f"'{op}' with '{keyword}'. Update TransformerEngine-FL or disable DSA fusion."
+        )
+    # Old TE-FL uses the document layout only to opt in to the native provider.
+    return {"document_layout": None}
 
 
 def validate_backend(config, attention):
@@ -49,6 +97,10 @@ def validate_backend(config, attention):
             manager.resolve(op)
         except RuntimeError as error:
             raise RuntimeError(f"Packed DSv4 requires TE-FL operator '{op}' on Ascend.") from error
+    if use_indexer and _use_native_dsa_indexer(config):
+        _indexer_options(manager, "packed_csa_indexer_topk", None, "use_native", True)
+        if use_loss and config.dsa_indexer_use_sparse_loss:
+            _indexer_options(manager, "packed_csa_attention_with_loss", None, "use_indexer_kl", True)
 
 
 def topk_alignment():
@@ -90,9 +142,13 @@ def indexer_topk(
     max_seqlen_q,
     max_seqlen_kv,
     q_causal_offsets=None,
+    use_native=None,
 ):
     starts, lengths = _key_ranges(cu_seqlens_q, cu_seqlens_kv, q_causal_offsets, q.size(0), ratio)
-    indices = _manager().call(
+    manager = _manager()
+    layout = (cu_seqlens_q, cu_seqlens_kv, q_causal_offsets, ratio)
+    options = _indexer_options(manager, "packed_csa_indexer_topk", layout, "use_native", use_native)
+    indices = manager.call(
         "packed_csa_indexer_topk",
         q,
         k,
@@ -102,7 +158,7 @@ def indexer_topk(
         max_seqlen_kv,
         topk,
         indexer_softmax_scale,
-        document_layout=(cu_seqlens_q, cu_seqlens_kv, q_causal_offsets, ratio),
+        **options,
     )
     return indices, (indices >= 0).sum(-1, dtype=torch.int32)
 
@@ -153,13 +209,20 @@ def attention_with_loss(
     logical_window_width,
     kv_reconstruction_parts,
     document_layout=None,
+    *,
+    use_indexer_kl=None,
 ):
     """Use gather autograd instead of the default backend's deferred RS inputs."""
     keys = indexer_topk_idxs
     if not sparse_loss:
         starts, lengths = _key_ranges(*indexer_layout, query.size(0), ratio)
         keys = (starts, lengths, max_seqlen_q // ratio)
-    output, loss = _manager().call(
+    manager = _manager()
+    options = _indexer_options(
+        manager, "packed_csa_attention_with_loss", document_layout if sparse_loss else None,
+        "use_indexer_kl", use_indexer_kl if sparse_loss else None,
+    )
+    output, loss = manager.call(
         "packed_csa_attention_with_loss",
         query,
         kv_full,
@@ -174,6 +237,6 @@ def attention_with_loss(
         logical_window_width,
         indexer_softmax_scale,
         q_padding_mask,
-        document_layout=document_layout if sparse_loss else None,
+        **options,
     )
     return output, loss * loss_coeff / loss_divisor

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from torch import Tensor
 
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
+from megatron.plugin.decorators import overridable
 
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -25,6 +27,12 @@ _BACKEND_MODULE_NAME_BY_BACKEND = {
 _BACKEND: Optional[ModuleType] = None
 _BACKEND_SELECTION: Optional[str] = None
 _LOGGER = logging.getLogger(__name__)
+
+
+@overridable
+def _is_packed_dsa_kernel_backend(config: TransformerConfig) -> bool:
+    """Return whether a platform plugin owns the selected packed DSA backend."""
+    return False
 
 
 def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
@@ -98,9 +106,12 @@ def _resolve_fused_hook(config: TransformerConfig, hook_name: str):
 
 
 def use_fused_dsa_kernels(config: TransformerConfig) -> bool:
-    """Return whether DSA should attempt optional fused kernels before falling back."""
+    """Return whether to attempt the generic DSA backend hooks."""
     backend = config.attention_backend
     if backend == AttnBackend.unfused or backend == "unfused":
+        return False
+    if _is_packed_dsa_kernel_backend(config):
+        # A packed-only provider does not supply the generic fused hooks below.
         return False
     return _get_dsa_kernel_backend(config) != "none"
 
@@ -310,6 +321,14 @@ __all__ = [
 
 def validate_dsa_kernel_backend(config: TransformerConfig) -> None:
     """Resolve the existing fusion flag and validate only the selected provider."""
+    if config.dsa_kernel_backend == "npu" and "MG_FL_PREFER" not in os.environ:
+        from megatron.plugin.platform import get_platform
+
+        get_platform()
+    if _is_packed_dsa_kernel_backend(config):
+        return
+    if config.dsa_kernel_backend == "npu":
+        raise ValueError("dsa_kernel_backend='npu' requires the Ascend platform override.")
     backend = _get_dsa_kernel_backend(config)
     config.dsa_kernel_backend = backend
     if backend == "none":

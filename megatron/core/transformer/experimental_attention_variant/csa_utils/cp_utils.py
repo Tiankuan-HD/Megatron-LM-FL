@@ -2,7 +2,7 @@
 """Contiguous packed CSA row ownership, boundary exchange and indexer metadata."""
 
 import math
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -274,6 +274,18 @@ def build_cp_indexer_layout(
     return cu_q_topk, cu_k_topk, q_causal_offsets
 
 
+@overridable
+def get_packed_dsa_indexer(config, backend) -> Callable:
+    """Select the DSA Indexer Top-K callable for the packed layout."""
+    return backend.indexer_topk
+
+
+@overridable
+def get_packed_dsa_loss(config, backend) -> Callable:
+    """Select the packed attention callable that computes Indexer loss."""
+    return backend.attention_with_loss
+
+
 def compute_cp_indexer_topk(
     q_indexer_local: torch.Tensor,
     weights_indexer_local: torch.Tensor,
@@ -286,6 +298,8 @@ def compute_cp_indexer_topk(
     indexer_softmax_scale: float,
     max_seqlen_q: int,
     backend=None,
+    *,
+    config=None,
 ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """Return local top-k and its local-Q/full-K packed layout."""
     topk_width = int(topk_width)
@@ -313,7 +327,7 @@ def compute_cp_indexer_topk(
 
     if backend is None:
         backend = get_packed_csa_backend(q_indexer_local.device)
-    topk, _ = backend.indexer_topk(
+    topk, _ = get_packed_dsa_indexer(config, backend)(
         q_indexer_local,
         k_indexer_seq_major,
         weights_indexer_local,

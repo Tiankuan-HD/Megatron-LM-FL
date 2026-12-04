@@ -359,6 +359,27 @@ register(
 
 
 register(
+    target="megatron.core.transformer.experimental_attention_variant.dsa_backend._is_packed_dsa_kernel_backend",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.dsa.is_packed_dsa_kernel_backend",
+    vendor="npu",
+    require_vendor_match=True,
+)
+
+register(
+    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.get_packed_dsa_indexer",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.get_packed_dsa_indexer",
+    vendor="npu",
+    require_vendor_match=True,
+)
+
+register(
+    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.get_packed_dsa_loss",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.get_packed_dsa_loss",
+    vendor="npu",
+    require_vendor_match=True,
+)
+
+register(
     target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.get_packed_csa_backend",
     impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.get_packed_csa_backend",
     vendor="npu",
