@@ -725,3 +725,12 @@ def indexer_topk(
         scores, lengths, top_k=min(topk, max_seqlen_kv), next_n=1, return_val=False
     )["indices"]
     return packed_layout.sanitize_topk(candidates, scores, lengths, output_width=topk)
+
+
+def gathered_for_loss(tensor):
+    """Route gathered gradients through fused backward's deferred local edges."""
+    return tensor.detach()
+
+
+topk_alignment = get_flash_mla_topk_alignment
+attention_with_loss = FusedCSAIndexerSparseAttnFromTopkFunc.apply

@@ -290,7 +290,12 @@ class DSv4HybridAttention(Attention):
         cp_size = cp_group.size()
         packed_seq = packed_seq_params is not None
         if packed_seq:
-            cp_utils.validate_packed_inputs(packed_seq_params, self.config, cp_group)
+            backend = cp_utils.validate_packed_inputs(
+                packed_seq_params, self.config, cp_group, device=hidden_states.device
+            )
+            validate_backend = getattr(backend, "validate_backend", None)
+            if validate_backend is not None:
+                validate_backend(self.core_attention, hidden_states.device)
             if hidden_states.shape[1] != 1:
                 raise ValueError("Packed DSv4 hidden states require a singleton batch dimension.")
         elif cp_size > 1:
@@ -429,7 +434,8 @@ class DSv4HybridAttention(Attention):
                 # Fused DSA backward retains the raw attention output O. Applying
                 # inverse RoPE to its view in-place corrupts the retained O used by
                 # the softmax backward, so this call needs private storage.
-                core_attn_out = fused_mla_rope_out_of_place(
+                core_attn_out = cp_utils.apply_dsv4_rope(
+                    fused_mla_rope_out_of_place,
                     core_attn_out,
                     rotary_pos_cos,
                     rotary_pos_sin,
@@ -782,7 +788,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         kv = kv[boundary_rows:]
                 else:
                     cp_rank = cp_group.rank()
-                    query = fused_mla_rope_inplace(
+                    query = cp_utils.apply_dsv4_rope(
+                        fused_mla_rope_inplace,
                         q,
                         rotary_pos_cos,
                         rotary_pos_sin,
@@ -794,7 +801,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         remove_interleaving=True,
                     )
                     kv = kv.unsqueeze(-2)
-                    kv = fused_mla_rope_inplace(
+                    kv = cp_utils.apply_dsv4_rope(
+                        fused_mla_rope_inplace,
                         kv,
                         rotary_pos_cos,
                         rotary_pos_sin,

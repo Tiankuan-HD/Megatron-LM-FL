@@ -352,3 +352,33 @@ def test_packed_cp_matches_full_attention_and_gradients(
         assert not failures, "\n\n".join(failures)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("with_loss", [False, True])
+def test_ascend_document_layout_uses_packed_indices(monkeypatch, with_loss):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires Ascend NPU")
+    from megatron.plugin.Ascend.transformer.experimental_attention_variant import csa
+
+    monkeypatch.setenv("NVTE_NPU_NATIVE_PACKED_CSA", "1")
+    cu = torch.tensor([0, 12, 24], device="npu", dtype=torch.int32)
+    real = cu.new_tensor([0, 10, 21])
+    compressed = cu.new_tensor([0, 3, 6])
+    mapping = cu.new_tensor([0, 1, 2, 4, 5, 6])
+    topk = cu.new_tensor([0, 1, 2, 3]).expand(8, -1)
+    indices, _, _, _ = packed_layout.build_attention_indices(
+        cu, 8, 8, 4, 4, 4, 4, topk, compressed, mapping,
+        for_indexer_loss=with_loss, compressed_rows=7, cu_seqlens_unpadded=real,
+    )
+    segments, base, _, _, _, local_ids = csa.build_document_layout(
+        cu, real, 8, 4, 4, 4, compressed, mapping, topk, indices, with_loss
+    )
+    torch.testing.assert_close(segments, cu.new_tensor([
+        [0, 2, 1, 6, 0, 2, 2], [4, 8, 8, 12, 3, 4, 0],
+    ]))
+    assert base == 12
+    expected_ids = cu.new_full((8, 4), -1)
+    expected_ids[:2, :2] = cu.new_tensor([0, 1])
+    expected_ids[-1, 0] = 0
+    torch.testing.assert_close(local_ids, expected_ids)

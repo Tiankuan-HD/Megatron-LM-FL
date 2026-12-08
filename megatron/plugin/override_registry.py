@@ -344,6 +344,20 @@ register(
 )
 
 
+register(
+    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.get_packed_csa_backend",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.get_packed_csa_backend",
+    vendor="npu",
+)
+
+
+register(
+    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.apply_dsv4_rope",
+    impl="megatron.plugin.Ascend.fusions.mla_rope.apply_dsv4_rope",
+    vendor="npu",
+)
+
+
 # Ascend expert-parallel communication/computation fusion.
 register(
     target="megatron.core.transformer.moe.moe_layer.MoELayer.compute_experts",

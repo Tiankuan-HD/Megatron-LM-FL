@@ -38,12 +38,6 @@ from .csa_utils.fused_sparse_attention import (
     fused_csa_indexer_sparse_attn,
     indexer_topk,
 )
-from .csa_utils.packed_sparse_attention import FusedCSAIndexerSparseAttnFromTopkFunc
-from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
-from .csa_utils.packed_sparse_attention import (
-    defer_reduce_scatter_wait,
-    get_flash_mla_topk_alignment,
-)
 
 #: Bit-exact determinism status for the eager CSA operations introduced here.
 #: The operations use CUDA reductions and indexed accumulation, but bit-exact
@@ -189,7 +183,8 @@ def _apply_rope(
     if squeeze_head:
         x = x.unsqueeze(-2)
     if config.apply_rope_fusion:
-        out = fused_mla_rope_inplace(
+        out = cp_utils.apply_dsv4_rope(
+            fused_mla_rope_inplace,
             x,
             rotary_pos_cos,
             rotary_pos_sin,
@@ -665,7 +660,8 @@ class Compressor(MegatronModule):
             cos, sin = self.rotary_pos_emb.get_cached_cos_sin(
                 max_seqlen_q, dtype=compressed.dtype, packed_seq=True, mscale=1.0
             )
-            compressed = fused_mla_rope_inplace(
+            compressed = cp_utils.apply_dsv4_rope(
+                fused_mla_rope_inplace,
                 compressed,
                 cos,
                 sin,
@@ -1209,7 +1205,9 @@ class CompressedSparseAttention(MegatronModule):
             output: [sq, b, np * v_head_dim]
         """
         if packed_seq_params is not None:
-            cp_utils.validate_packed_inputs(packed_seq_params, self.config, self.pg_collection.cp)
+            backend = cp_utils.validate_packed_inputs(
+                packed_seq_params, self.config, self.pg_collection.cp, device=query.device
+            )
             if attention_mask is not None:
                 raise ValueError(
                     "Packed CSA uses its document and causal metadata, not attention_mask."
@@ -1225,7 +1223,7 @@ class CompressedSparseAttention(MegatronModule):
                 boundary_hidden = x.new_empty((0, *x.shape[1:]))
                 boundary_kv = key.new_empty((0, *key.shape[1:]))
             return self._forward_packed(
-                query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params
+                query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params, backend
             )
         if attention_mask is not None:
             raise ValueError(
@@ -1382,6 +1380,7 @@ class CompressedSparseAttention(MegatronModule):
         boundary_hidden: Optional[torch.Tensor],
         boundary_kv: Optional[torch.Tensor],
         packed_seq_params: PackedSeqParams,
+        backend=None,
     ) -> torch.Tensor:
         """THD-packed context-parallel branch.
 
@@ -1390,6 +1389,10 @@ class CompressedSparseAttention(MegatronModule):
         """
         # ---- Step 1: CP metadata and THD shape contract ----------------------
         cp_group = self.pg_collection.cp
+        if backend is None:
+            backend = cp_utils.validate_packed_inputs(
+                packed_seq_params, self.config, cp_group, device=query.device
+            )
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
 
@@ -1468,11 +1471,10 @@ class CompressedSparseAttention(MegatronModule):
                     compressed_position_ids=compressed_position_ids,
                 )
                 nvtx_range_pop("dsv4_cp_indexer_k_compressor")
-                # Build this edge before the independent attention
-                # compressor and indexer projection branches. Their newer
-                # backward nodes can then run while Indexer-K RS completes.
-                # The zero-loss and inference paths simply never consume it.
-                local_k_indexer_grad_edge, indexer_k_rs_state = defer_reduce_scatter_wait(
+                # A backend using deferred RS builds its consumer edge before
+                # independent backward nodes so they can overlap the wait.
+                # A backend using gather autograd returns no deferred edge.
+                local_k_indexer_grad_edge, indexer_k_rs_state = backend.defer_reduce_scatter_wait(
                     indexer_compressed_local.squeeze(1),
                     "dsv4_cp_indexer_k_reduce_scatter_consumer_wait",
                 )
@@ -1495,12 +1497,13 @@ class CompressedSparseAttention(MegatronModule):
             )
             nvtx_range_pop("dsv4_cp_attention_kv_compressor")
             if indexer is not None:
-                # Create this edge before the independent indexer projection
-                # nodes. Autograd then executes those newer backward nodes
-                # before this edge waits for the compressed-KV RS.
-                local_compressed_kv_grad_edge, compressed_kv_rs_state = defer_reduce_scatter_wait(
-                    compressed_kv_local.squeeze(1),
-                    "dsv4_cp_attention_kv_reduce_scatter_consumer_wait",
+                # Deferred RS backends create the KV consumer before indexer
+                # projection, allowing its newer backward nodes to run first.
+                local_compressed_kv_grad_edge, compressed_kv_rs_state = (
+                    backend.defer_reduce_scatter_wait(
+                        compressed_kv_local.squeeze(1),
+                        "dsv4_cp_attention_kv_reduce_scatter_consumer_wait",
+                    )
                 )
                 # Queue the attention-KV gather as soon as its local producer
                 # completes. Indexer-K was enqueued first on every CP rank, so
@@ -1570,6 +1573,7 @@ class CompressedSparseAttention(MegatronModule):
                     indexer.index_topk,
                     indexer.softmax_scale,
                     max_seqlen_q=max_seqlen_q,
+                    backend=backend,
                 )
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
@@ -1586,11 +1590,12 @@ class CompressedSparseAttention(MegatronModule):
         )
 
         # ---- Step 6: concatenate the raw local KV sources -------------------
-        # The fused training path owns both CP reduce-scatters. Detach the
-        # gathered buffer here and return each local gradient through a
-        # branch-local deferred consumer edge below.
+        # The backend pairs gathered_for_loss with its local gradient edges:
+        # fused backward owns deferred RS, or gather autograd owns the gradient.
         compressed_kv_for_attention = (
-            compressed_kv_rank_major.detach() if use_indexer_loss else compressed_kv_rank_major
+            backend.gathered_for_loss(compressed_kv_rank_major)
+            if use_indexer_loss
+            else compressed_kv_rank_major
         )
         kv_full_thd = torch.cat((boundary_kv, kv_local, compressed_kv_for_attention), dim=0)
         # ``kv_full_thd`` stays the autograd input so its cat edge owns dKV.
@@ -1632,8 +1637,16 @@ class CompressedSparseAttention(MegatronModule):
             for_indexer_loss=use_indexer_loss,
             compressed_rows=compressed_kv_rank_major.shape[0],
             cu_seqlens_unpadded=cu_seqlens_q_unpadded,
-            output_alignment=get_flash_mla_topk_alignment(),
+            output_alignment=backend.topk_alignment(),
         )
+        backend_kwargs = {}
+        build_layout = getattr(backend, "build_document_layout", None)
+        if build_layout is not None and (not use_indexer_loss or sparse_indexer_loss):
+            backend_kwargs["document_layout"] = build_layout(
+                cu_seqlens, cu_seqlens_q_unpadded, global_start, d_window, self.window_size,
+                ratio, cu_seqlens_compressed, seq_to_rank_row, compressed_topk,
+                topk_idxs, use_indexer_loss,
+            )
         if use_indexer_loss:
             # ---- Step 7a: indexer-loss path ----------------------------------
             k_indexer_for_loss = k_indexer_rank_major
@@ -1643,14 +1656,14 @@ class CompressedSparseAttention(MegatronModule):
                 compressed_kv_for_loss = torch.index_select(
                     compressed_kv_rank_major, 0, seq_to_rank_row.clamp_min(0)
                 )
-            k_indexer_for_loss = k_indexer_for_loss.detach()
+            k_indexer_for_loss = backend.gathered_for_loss(k_indexer_for_loss)
             compressed_kv_for_loss = compressed_kv_for_loss.detach()
             loss_divisor = 1 if self.config.calculate_per_token_loss else l_local * cp_size
             if not self.config.calculate_per_token_loss and cu_seqlens_q_unpadded is not None:
                 # Match the reference DSA mean over real query rows. Keep the
                 # scalar on device so padded THD remains CUDA-graph safe.
                 loss_divisor = cu_seqlens_q_unpadded[-1].clamp_min(1)
-            output, indexer_loss = FusedCSAIndexerSparseAttnFromTopkFunc.apply(
+            output, indexer_loss = backend.attention_with_loss(
                 query,
                 kv_full_thd,
                 self.attn_sink.float(),
@@ -1678,6 +1691,7 @@ class CompressedSparseAttention(MegatronModule):
                 compressed_kv_rs_state,
                 self.window_size,
                 kv_reconstruction_parts,
+                **backend_kwargs,
             )
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                 loss=indexer_loss,
@@ -1689,7 +1703,7 @@ class CompressedSparseAttention(MegatronModule):
             return output.unsqueeze(1)
 
         # ---- Step 7b: sparse attention path ----------------------------------
-        output = packed_csa_sparse_attn(
+        output = backend.csa_sparse_attn(
             query,
             kv_full_thd,
             self.attn_sink.float(),
@@ -1698,6 +1712,7 @@ class CompressedSparseAttention(MegatronModule):
             topk_length=topk_length,
             kv_reconstruction_parts=kv_reconstruction_parts,
             q_padding_mask=q_padding_mask,
+            **backend_kwargs,
         )
         if training_with_grad and indexer is not None:
             # Zero loss or a pack without compressed keys still needs explicit
