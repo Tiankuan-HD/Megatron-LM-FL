@@ -32,6 +32,7 @@ import torch
 from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
+from megatron.plugin.decorators import overridable
 
 logger = logging.getLogger(__name__)
 LOG2E = math.log2(math.e)
@@ -2966,6 +2967,7 @@ def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto")
     return native_h_aggregate(x, h_pre)
 
 
+@overridable
 def fused_h_post_bda(
     h_res: Tensor,
     original_residual: Tensor,

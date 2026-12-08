@@ -58,6 +58,20 @@ register(
 )
 
 # =============================================================================
+# Transformer - hyper_connection
+# =============================================================================
+register(
+    target="megatron.core.fusions.fused_mhc_kernels.fused_h_post_bda",
+    impl="megatron.plugin.Ascend.fusions.mhc.fused_h_post_bda",
+    vendor="npu",
+)
+register(
+    target="megatron.core.transformer.hyper_connection.HyperConnectionModule._forward_normal",
+    impl="megatron.plugin.Ascend.fusions.mhc.mhc_pre_sinkhorn_forward",
+    vendor="npu",
+)
+
+# =============================================================================
 # Transformer - fusions.fused_bias_swiglu
 # =============================================================================
 register(
