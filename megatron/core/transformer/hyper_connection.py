@@ -13,6 +13,7 @@ from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import nvtx_decorator
+from megatron.plugin.decorators import overridable
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
@@ -554,6 +555,7 @@ class HyperConnectionModule(MegatronModule):
             result = self._forward_normal(hidden_states)
         return result if return_residual else result[:3]
 
+    @overridable
     def _forward_normal(self, hidden_states: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         """
         Normal forward pass without checkpointing.

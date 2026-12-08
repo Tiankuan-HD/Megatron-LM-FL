@@ -44,7 +44,12 @@ class _GatedSiLUMul(torch.autograd.Function):
 
 def apply_gated_norm(self, x, gate):
     """Fuse SiLU gating; the override registry selects the NPU implementation."""
-    if not _HAS_TRITON or self.act_fn is not F.silu:
+    if (
+        self.config.gdn_gated_output_norm_fusion
+        or x.device.type != "npu"
+        or not _HAS_TRITON
+        or self.act_fn is not F.silu
+    ):
         from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 
         return GatedDeltaNet._apply_gated_norm.__wrapped__(self, x, gate)
