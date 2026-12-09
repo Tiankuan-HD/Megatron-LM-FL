@@ -396,11 +396,6 @@ register(
     impl="megatron.plugin.Ascend.transformer.moe.fused_experts.preprocess",
     vendor="npu",
 )
-register(
-    target="megatron.core.transformer.moe.token_dispatcher.MoEAlltoAllTokenDispatcher.dispatch_preprocess",
-    impl="megatron.plugin.Ascend.transformer.moe.fused_experts.dispatch_preprocess",
-    vendor="npu",
-)
 
 # Ascend chunked optimizer state staging.
 register(
