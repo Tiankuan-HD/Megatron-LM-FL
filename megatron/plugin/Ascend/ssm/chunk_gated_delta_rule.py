@@ -119,7 +119,8 @@ def chunk_gated_delta_rule(
             output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             cu_seqlens=cu_seqlens,
-            head_first=head_first,
+            # BTHD is FLA's default. Newer versions reject even head_first=False.
+            **({"head_first": True} if head_first else {}),
         )
 
     if use_qk_l2norm_in_kernel:

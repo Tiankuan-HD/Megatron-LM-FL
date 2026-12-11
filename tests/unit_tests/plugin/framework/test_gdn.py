@@ -183,6 +183,17 @@ def supported_inputs():
     )
 
 
+@pytest.mark.parametrize("layout", [{}, {"head_first": False}], ids=["default", "sequence_first"])
+def test_packed_fallback_uses_default_layout(monkeypatch, supported_inputs, layout):
+    fallback = Mock()
+    monkeypatch.setitem(
+        sys.modules, "fla.ops.gated_delta_rule", SimpleNamespace(chunk_gated_delta_rule=fallback)
+    )
+    supported_inputs["cu_seqlens"] = torch.tensor([0, 1, 65], dtype=torch.int32)
+    assert P.chunk_gated_delta_rule(**supported_inputs, **layout) is fallback.return_value
+    fallback.assert_called_once_with(**supported_inputs, scale=None, use_qk_l2norm_in_kernel=False)
+
+
 def test_supported_input(supported_inputs):
     assert P._npu_kernels_support(**supported_inputs)
 
