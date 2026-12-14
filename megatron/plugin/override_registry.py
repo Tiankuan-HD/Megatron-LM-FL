@@ -318,6 +318,11 @@ register(
     impl="megatron.plugin.Ascend.fusions.linear_cross_entropy.compute_output_loss",
     vendor="npu",
 )
+register(
+    target="megatron.core.models.gpt.gpt_model._supervised_output_loss",
+    impl="megatron.plugin.Ascend.fusions.linear_cross_entropy.supervised_output_loss",
+    vendor="npu",
+)
 
 # Ascend grouped expert parameters and GEMM execution.
 register(

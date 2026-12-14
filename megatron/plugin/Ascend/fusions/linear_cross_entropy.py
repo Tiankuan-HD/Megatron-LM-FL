@@ -124,6 +124,60 @@ class _LinearCrossEntropy(torch.autograd.Function):
         )
 
 
+def _can_fuse(model, hidden_states, output_layer, runtime_gather_output, scale_logits_fn):
+    from megatron.core.models.common.language_module.language_module import LanguageModule
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    config = model.config
+    if (
+        os.getenv("MEGATRON_FUSE_CE_MM", "0") != "1"
+        or hidden_states.device.type != "npu"
+        or not isinstance(output_layer, ColumnParallelLinear)
+        or not config.cross_entropy_loss_fusion
+        or config.cross_entropy_fusion_impl != "native"
+    ):
+        return False
+    gather = output_layer.gather_output if runtime_gather_output is None else runtime_gather_output
+    context = config._cpu_offloading_context
+    if (
+        gather
+        or output_layer.gradient_accumulation_fusion
+        or config.defer_embedding_wgrad_compute
+        or config.cpu_offloading
+        or (context is not None and context.inside_context)
+    ):
+        return False
+    if scale_logits_fn is not None and (
+        getattr(scale_logits_fn, "__self__", None) is not model
+        or getattr(scale_logits_fn, "__func__", None) is not LanguageModule._scale_logits
+    ):
+        return False
+    return True
+
+
+def supervised_output_loss(
+    model, hidden: torch.Tensor, targets: torch.Tensor, weight: torch.Tensor | None
+) -> torch.Tensor:
+    """Fuse selected rows without a second SP gather or dgrad reduction."""
+    from megatron.core.models.gpt.gpt_model import _supervised_output_loss
+
+    head = model.output_layer
+    if not _can_fuse(model, hidden, head, None, model._scale_logits):
+        return _supervised_output_loss.__wrapped__(model, hidden, targets, weight)
+
+    scale = model.config.mup_output_mult if model.config.use_mup else 1.0
+
+    def processor(rows, live_weight):
+        # Cap each projection at one chunk, even below the ordinary head's save limit.
+        chunked = targets.numel() > _chunk_size(live_weight)
+        return _LinearCrossEntropy.apply(
+            rows, live_weight, targets, head.tp_group, None, scale, chunked
+        )
+
+    loss, _ = head(hidden, weight=weight, output_processor=processor)
+    return loss
+
+
 def compute_output_loss(
     self,
     hidden_states: torch.Tensor,
@@ -135,13 +189,12 @@ def compute_output_loss(
 ) -> torch.Tensor:
     """Fuse the Ascend output projection with vocabulary-parallel per-token CE."""
     from megatron.core.models.common.language_module.language_module import LanguageModule
-    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
     from megatron.core.tensor_parallel.mappings import (
         copy_to_tensor_model_parallel_region,
         gather_from_sequence_parallel_region,
     )
 
-    def fallback():
+    if not _can_fuse(self, hidden_states, output_layer, runtime_gather_output, scale_logits_fn):
         return LanguageModule.compute_output_loss.__wrapped__(
             self,
             hidden_states,
@@ -153,29 +206,6 @@ def compute_output_loss(
         )
 
     config = self.config
-    if (
-        os.getenv("MEGATRON_FUSE_CE_MM", "0") != "1"
-        or hidden_states.device.type != "npu"
-        or not isinstance(output_layer, ColumnParallelLinear)
-        or not config.cross_entropy_loss_fusion
-        or config.cross_entropy_fusion_impl != "native"
-    ):
-        return fallback()
-    gather = output_layer.gather_output if runtime_gather_output is None else runtime_gather_output
-    context = config._cpu_offloading_context
-    if (
-        gather
-        or output_layer.gradient_accumulation_fusion
-        or config.defer_embedding_wgrad_compute
-        or config.cpu_offloading
-        or (context is not None and context.inside_context)
-    ):
-        return fallback()
-    if scale_logits_fn is not None and (
-        getattr(scale_logits_fn, "__self__", None) is not self
-        or getattr(scale_logits_fn, "__func__", None) is not LanguageModule._scale_logits
-    ):
-        return fallback()
     if callable(labels):
         labels = labels()
     scale = config.mup_output_mult if scale_logits_fn is not None and config.use_mup else 1.0

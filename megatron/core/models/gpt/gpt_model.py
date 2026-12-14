@@ -44,10 +44,31 @@ from megatron.core.utils import (
 )
 
 ######## FlagScale Begin ########
+from megatron.plugin.decorators import overridable
 from megatron.plugin.platform import get_platform
 
 cur_platform = get_platform()
 ######## FlagScale End ########
+
+
+@overridable
+def _supervised_output_loss(
+    model, hidden: Tensor, targets: Tensor, weight: Tensor | None
+) -> Tensor:
+    """Project rows already gathered across the sequence-parallel group."""
+    head = model.output_layer
+    logits = head._forward_impl(
+        input=hidden,
+        weight=head.weight if weight is None else weight,
+        bias=None,
+        gradient_accumulation_fusion=head.gradient_accumulation_fusion,
+        allreduce_dgrad=False,
+        sequence_parallel=False,
+        grad_output_buffer=None,
+        wgrad_deferral_limit=0,
+        tp_group=head.tp_group,
+    )
+    return model.compute_language_model_loss(targets, model._scale_logits(logits))
 
 
 class GPTModel(LanguageModule):
@@ -665,18 +686,7 @@ class GPTModel(LanguageModule):
             # Keep every TP rank and the output weight in the backward graph.
             rows = hidden[:1]
             targets = labels.new_zeros(1)
-        logits = head._forward_impl(
-            input=rows.unsqueeze(1),
-            weight=head.weight if weight is None else weight,
-            bias=None,
-            gradient_accumulation_fusion=head.gradient_accumulation_fusion,
-            allreduce_dgrad=False,
-            sequence_parallel=False,
-            grad_output_buffer=None,
-            wgrad_deferral_limit=0,
-            tp_group=head.tp_group,
-        )
-        losses = self.compute_language_model_loss(targets.unsqueeze(0), self._scale_logits(logits))
+        losses = _supervised_output_loss(self, rows.unsqueeze(1), targets.unsqueeze(0), weight)
         result = losses.new_zeros(labels.numel())
         if indices.numel():
             result = result.index_copy(0, indices, losses.reshape(-1))
