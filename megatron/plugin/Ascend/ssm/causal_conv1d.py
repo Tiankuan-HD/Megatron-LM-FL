@@ -1,6 +1,8 @@
 # Copyright (c) 2026, BAAI. All rights reserved.
 # See LICENSE for license information.
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -40,17 +42,86 @@ class _CausalConv1d(torch.autograd.Function):
         return dx, dw, db, None
 
 
+def _supports_packed(x, weight, bias, cu_seqlens):
+    """Check the packed layout after GatedDeltaNet has validated the document boundaries."""
+    if not isinstance(cu_seqlens, torch.Tensor) or x.device.type != "npu":
+        return False
+    if x.ndim != 3 or x.shape[0] != 1 or not x.numel() or x.stride(-1) != 1:
+        return False
+    channels = x.shape[-1]
+    if channels % 64 or x.stride(1) < channels or weight.shape != (channels, 4):
+        return False
+    if bias is not None and (bias.shape != (channels,) or not bias.is_contiguous()):
+        return False
+    for tensor in (x, weight, bias):
+        if tensor is not None and (tensor.device != x.device or tensor.dtype != torch.bfloat16):
+            return False
+    if cu_seqlens.device != x.device or cu_seqlens.dtype not in (torch.int32, torch.int64):
+        return False
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2 or not cu_seqlens.is_contiguous():
+        return False
+    if os.getenv("FLA_DISABLE_BACKEND_DISPATCH") == "1":
+        return False
+    from fla.ops import utils
+
+    return hasattr(utils, "prepare_chunk_indices")
+
+
+class _PackedConv1d(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, cu_seqlens):
+        from fla.ops.utils import prepare_chunk_indices
+
+        from .causal_conv1d_kernels import PACKED_BT, packed_silu
+
+        with torch.npu.device(x.device):
+            # FLA caches by object identity. A fresh view invalidates stale tiles after
+            # in-place edits without copying the boundaries or synchronizing the host.
+            boundaries = cu_seqlens
+            if cu_seqlens.is_inference() or cu_seqlens._version:
+                boundaries = cu_seqlens.view_as(cu_seqlens)
+            indices = prepare_chunk_indices(boundaries, PACKED_BT)
+            ctx.save_for_backward(x, weight, bias, cu_seqlens, indices)
+            return packed_silu(x, weight, bias, cu_seqlens, indices)
+
+    @staticmethod
+    def backward(ctx, grad):
+        from .causal_conv1d_kernels import packed_backward, packed_silu
+
+        x, weight, bias, cu_seqlens, indices = ctx.saved_tensors
+        with torch.npu.device(x.device):
+            dconv = packed_silu(x, weight, bias, cu_seqlens, indices, grad.contiguous())
+            dx, dw, db = packed_backward(
+                x, weight, dconv, cu_seqlens, indices, *ctx.needs_input_grad[:3]
+            )
+        return dx, dw, db, None
+
+
 def causal_conv1d(x, weight=None, bias=None, residual=None, initial_state=None,
                   output_final_state=False, activation=None, backend="triton",
                   cu_seqlens=None, **kwargs):
-    if (backend != "triton" or kwargs or weight is None or initial_state is not None
-            or output_final_state or cu_seqlens is not None
-            or activation not in (None, "silu", "swish")):
+    supported = (
+        backend == "triton"
+        and not kwargs
+        and weight is not None
+        and initial_state is None
+        and not output_final_state
+        and activation in (None, "silu", "swish")
+    )
+    if supported and cu_seqlens is not None:
+        supported = (
+            residual is None
+            and activation is not None
+            and _supports_packed(x, weight, bias, cu_seqlens)
+        )
+    if not supported:
         from fla.modules.convolution import causal_conv1d as original
 
         return original(x=x, weight=weight, bias=bias, residual=residual,
                         initial_state=initial_state, output_final_state=output_final_state,
                         activation=activation, backend=backend, cu_seqlens=cu_seqlens, **kwargs)
+    if cu_seqlens is not None:
+        return _PackedConv1d.apply(x, weight.t().contiguous(), bias, cu_seqlens), None
     silu = activation in ("silu", "swish")
     if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.float64:
         dtype = torch.get_autocast_dtype(x.device.type)

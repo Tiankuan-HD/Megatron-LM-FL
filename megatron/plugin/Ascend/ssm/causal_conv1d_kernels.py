@@ -172,3 +172,105 @@ def backward(x, weight, grad, need_x, need_weight, need_bias):
         )
         _reduce[(triton.cdiv(d, 32),)](partial, dw, db, d, k, splits, need_bias, 32)
     return dx, dw if need_weight else None, db
+
+
+# Reuse the same document tiles for forward, SiLU recomputation and all gradients.
+# Only the channel tile changes to fit the backward working set in Ascend UB.
+PACKED_BT = 64
+
+
+@triton.jit
+def _packed_tile(CU, INDICES, task, D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    chunk = task // (D // BD)
+    channel = task % (D // BD) * BD
+    doc = tl.load(INDICES + 2 * chunk).to(tl.int32)
+    row = tl.load(INDICES + 2 * chunk + 1).to(tl.int32) * BT
+    begin = tl.load(CU + doc).to(tl.int64)
+    length = tl.load(CU + doc + 1).to(tl.int64) - begin
+    return chunk, channel, row, begin, length
+
+
+@triton.jit(do_not_specialize=["chunks"])
+def _packed_silu(X, W, BIAS, CU, INDICES, DY, OUT, chunks, STRIDE: tl.constexpr,
+                 D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    for task in range(tl.program_id(0), chunks * (D // BD), tl.num_programs(0)):
+        _, channel, row, begin, length = _packed_tile(CU, INDICES, task, D, BT, BD)
+        c = channel + tl.arange(0, BD)
+        acc = tl.zeros((BT, BD), tl.float32)
+        for k in tl.static_range(4):
+            window = tl.make_block_ptr(X + begin * STRIDE, (length, D), (STRIDE, 1),
+                                       (row + k - 3, channel), (BT, BD), (1, 0))
+            x = tl.load(window, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            w = tl.load(W + k * D + c).to(tl.float32)
+            acc += x * w[None, :]
+        if BIAS is not None:
+            acc += tl.load(BIAS + c).to(tl.float32)[None, :]
+        if DY is None:
+            result = acc * tl.sigmoid(acc)
+        else:
+            # FLA reconstructs the pre-activation in BF16 before differentiating SiLU.
+            y = tl.cast(acc, tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+            grad = tl.make_block_ptr(DY + begin * D, (length, D), (D, 1),
+                                     (row, channel), (BT, BD), (1, 0))
+            dy = tl.load(grad, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            s = tl.sigmoid(y)
+            result = dy * s * (1.0 + y * (1.0 - s))
+        dst = tl.make_block_ptr(OUT + begin * D, (length, D), (D, 1),
+                                (row, channel), (BT, BD), (1, 0))
+        tl.store(dst, tl.cast(result, tl.bfloat16, fp_downcast_rounding="rtne"), boundary_check=(0,))
+
+
+@triton.jit(do_not_specialize=["chunks"])
+def _packed_grads(X, W, G, CU, INDICES, DX, DW, DB, chunks, STRIDE: tl.constexpr,
+                  D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    for task in range(tl.program_id(0), chunks * (D // BD), tl.num_programs(0)):
+        chunk, channel, row, begin, length = _packed_tile(CU, INDICES, task, D, BT, BD)
+        c = channel + tl.arange(0, BD)
+        if DW is not None:
+            src = tl.make_block_ptr(X + begin * STRIDE, (length, D), (STRIDE, 1),
+                                    (row, channel), (BT, BD), (1, 0))
+            x = tl.load(src, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        dx = tl.zeros((BT, BD), tl.float32)
+        # Each future output contributes to both dx and the corresponding weight tap.
+        for shift in tl.static_range(4):
+            grad = tl.make_block_ptr(G + begin * D, (length, D), (D, 1),
+                                     (row + shift, channel), (BT, BD), (1, 0))
+            g = tl.load(grad, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            if DX is not None:
+                w = tl.load(W + (3 - shift) * D + c).to(tl.float32)
+                dx += g * w[None, :]
+            if DW is not None:
+                offset = (chunk.to(tl.int64) * 4 + 3 - shift) * D
+                tl.store(DW + offset + c, tl.sum(x * g, 0))
+            if DB is not None and shift == 0:
+                tl.store(DB + chunk.to(tl.int64) * D + c, tl.sum(g, 0))
+        if DX is not None:
+            dst = tl.make_block_ptr(DX + begin * D, (length, D), (D, 1),
+                                    (row, channel), (BT, BD), (1, 0))
+            tl.store(dst, dx.to(tl.bfloat16), boundary_check=(0,))
+
+
+def packed_silu(x, weight, bias, cu_seqlens, indices, grad=None):
+    """Compute the packed output or its SiLU gradient without saving pre-activations."""
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    channels = x.shape[-1]
+    grid = _grid(x, len(indices) * (channels // 64))
+    _packed_silu[grid](x, weight, bias, cu_seqlens, indices, grad, out, len(indices),
+                       x.stride(1), channels, PACKED_BT, 64)
+    return out
+
+
+def packed_backward(x, weight, grad, cu_seqlens, indices, need_x, need_weight, need_bias):
+    """Accumulate per-document chunk partials in FP32, then reduce across the pack."""
+    chunks, channels = len(indices), x.shape[-1]
+    dx = torch.empty_like(grad) if need_x else None
+    dw = x.new_empty((chunks, 4, channels), dtype=torch.float32) if need_weight else None
+    db = x.new_empty((chunks, channels), dtype=torch.float32) if need_bias else None
+    grid = _grid(x, chunks * (channels // 32))
+    _packed_grads[grid](x, weight, grad, cu_seqlens, indices, dx, dw, db, chunks,
+                        x.stride(1), channels, PACKED_BT, 32)
+    if need_weight:
+        dw = dw.sum(0).to(weight.dtype)
+    if need_bias:
+        db = db.sum(0).to(x.dtype)
+    return dx, dw, db

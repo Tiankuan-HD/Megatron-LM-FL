@@ -359,6 +359,83 @@ def test_npu_convolution_gradients(activation, residual, monkeypatch):
         torch.testing.assert_close(result, ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "bias,activation,index_dtype", [(False, "silu", torch.int32), (True, "swish", torch.int64)]
+)
+def test_npu_packed_convolution_gradients(bias, activation, index_dtype, monkeypatch):
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+    pytest.importorskip("fla.ops.utils")
+    from megatron.plugin.Ascend.ssm import causal_conv1d_kernels as kernels
+
+    monkeypatch.delenv("FLA_DISABLE_BACKEND_DISPATCH", raising=False)
+    backward = Mock(wraps=kernels.packed_backward)
+    monkeypatch.setattr(kernels, "packed_backward", backward)
+    torch.manual_seed(153)
+    lengths = [1, 2, 63, 64, 65, 3]
+    cu = torch.tensor([0, *lengths], dtype=index_dtype).cumsum(0, dtype=index_dtype).npu()
+    options = dict(device="npu", dtype=torch.bfloat16)
+    x = torch.randn(1, sum(lengths), 216, **options)[..., :128].requires_grad_()
+    weight = torch.randn(128, 4, **options).requires_grad_()
+    b = torch.randn(128, **options).requires_grad_() if bias else None
+    inputs = (x, weight, b) if bias else (x, weight)
+    y, state = C.causal_conv1d(x, weight, b, activation=activation, cu_seqlens=cu)
+    assert state is None
+    dy = torch.randn(1, sum(lengths), 256, **options)[..., ::2]
+    dy[:, :3] = 0
+    dx, *params = torch.autograd.grad(y, inputs, dy)
+    backward.assert_called_once()
+    assert torch.count_nonzero(dx[:, :3]).item() == 0
+
+    # Each document has its own zero-padded history, including the last partial tile.
+    refs = [t.detach().cpu().float().requires_grad_() for t in inputs]
+    outputs = []
+    for doc in refs[0].split(lengths, dim=1):
+        windows = torch.nn.functional.pad(doc, (0, 0, 3, 0)).unfold(1, 4, 1)
+        linear = (windows * refs[1]).sum(-1)
+        if bias:
+            linear = linear + refs[2]
+        outputs.append(torch.nn.functional.silu(linear))
+    expected = torch.cat(outputs, dim=1)
+    grads = torch.autograd.grad(expected, refs, dy.cpu().float())
+    for result, ref in zip((y, dx, *params), (expected, *grads)):
+        assert result.dtype == x.dtype and result.shape == ref.shape
+        assert (result.detach().cpu().float() - ref).norm() < 0.006 * ref.norm()
+
+
+def test_npu_packed_convolution_updated_boundaries(monkeypatch):
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+    pytest.importorskip("fla.ops.utils")
+    monkeypatch.delenv("FLA_DISABLE_BACKEND_DISPATCH", raising=False)
+    cu = torch.tensor([0, 64, 128], device="npu", dtype=torch.int32)
+    x = torch.ones(1, 128, 64, device="npu", dtype=torch.bfloat16)
+    weight = torch.ones(64, 4, device="npu", dtype=x.dtype)
+    with torch.no_grad():
+        original, _ = C.causal_conv1d(x, weight, activation="silu", cu_seqlens=cu)
+        # The second document now needs a second tile for its last token.
+        cu[1] = 63
+        updated, _ = C.causal_conv1d(x, weight, activation="silu", cu_seqlens=cu)
+        expected = torch.cat([original[:, :63], original[:, 64:], original[:, -1:]], dim=1)
+        torch.testing.assert_close(updated, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "npu"])
+def test_packed_convolution_fallback(device, monkeypatch):
+    if device == "npu" and (not hasattr(torch, "npu") or not torch.npu.is_available()):
+        pytest.skip("Ascend NPU required")
+    monkeypatch.setenv("FLA_DISABLE_BACKEND_DISPATCH", "1" if device == "npu" else "0")
+    fallback = Mock()
+    monkeypatch.setitem(
+        sys.modules, "fla.modules.convolution", SimpleNamespace(causal_conv1d=fallback)
+    )
+    x = torch.randn(1, 5, 64, dtype=torch.bfloat16, device=device)
+    weight = torch.randn(64, 4, dtype=x.dtype, device=device)
+    cu = torch.tensor([0, 1, 5], dtype=torch.int32, device=device)
+    assert C.causal_conv1d(x, weight, activation="silu", cu_seqlens=cu) is fallback.return_value
+    assert fallback.call_args.kwargs["cu_seqlens"] is cu
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("length", [65, 128])
 @pytest.mark.parametrize("normalize", [False, True])
