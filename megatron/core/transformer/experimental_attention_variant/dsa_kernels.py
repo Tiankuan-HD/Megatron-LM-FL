@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from torch import Tensor
 
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
+from megatron.plugin.decorators import overridable
 
 if TYPE_CHECKING:
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -30,8 +31,20 @@ def _get_dsa_kernel_backend(config: TransformerConfig) -> str:
     """Return the configured DSA kernel backend."""
     backend = config.dsa_kernel_backend
     if backend != "none" and backend not in _BACKEND_MODULE_NAME_BY_BACKEND:
-        raise ValueError("dsa_kernel_backend must be one of: none, cudnn")
+        if get_plugin_dsa_backend(backend) is None:
+            raise ValueError(f"Unknown or unavailable dsa_kernel_backend: {backend!r}")
     return backend
+
+
+def _no_plugin_dsa_backend(backend: str) -> Optional[str]:
+    """Default when no vendor has been selected."""
+    return None
+
+
+@overridable
+def get_plugin_dsa_backend(backend: str) -> Optional[str]:
+    """Return a vendor module path for an additional backend name."""
+    return _no_plugin_dsa_backend(backend)
 
 
 def _get_backend_module_name(config: TransformerConfig) -> Optional[str]:
@@ -39,7 +52,7 @@ def _get_backend_module_name(config: TransformerConfig) -> Optional[str]:
     backend = _get_dsa_kernel_backend(config)
     if backend == "none":
         return None
-    return _BACKEND_MODULE_NAME_BY_BACKEND[backend]
+    return _BACKEND_MODULE_NAME_BY_BACKEND.get(backend) or get_plugin_dsa_backend(backend)
 
 
 def _load_backend(config: TransformerConfig) -> Optional[ModuleType]:
@@ -93,7 +106,43 @@ def use_fused_dsa_kernels(config: TransformerConfig) -> bool:
     backend = config.attention_backend
     if backend == AttnBackend.unfused or backend == "unfused":
         return False
-    return _get_dsa_kernel_backend(config) != "none"
+    name = _get_dsa_kernel_backend(config)
+    if name == "none":
+        return False
+    if name in _BACKEND_MODULE_NAME_BY_BACKEND:
+        return True
+    return _load_backend(config).supports_attention_variant(config)
+
+
+def validate_dsa_kernel_backend(config: TransformerConfig) -> None:
+    """Validate the normal DSA backend or the selected vendor provider."""
+    from megatron.core.utils import _validate_dsa_kernel_backend_dependencies
+
+    name = _get_dsa_kernel_backend(config)
+    if name == "none" or name in _BACKEND_MODULE_NAME_BY_BACKEND:
+        _validate_dsa_kernel_backend_dependencies(name)
+    else:
+        _load_backend(config).validate_dsa_kernel_backend(config)
+
+
+def use_fused_topk_with_reference_loss(config: TransformerConfig, indexer_query: Tensor) -> bool:
+    """Only opt in when the provider supports reuse of its indices by reference KL."""
+    if config.dsa_kernel_backend in _BACKEND_MODULE_NAME_BY_BACKEND:
+        return False
+    supports = getattr(_load_backend(config), "use_fused_topk_with_reference_loss", None)
+    return supports is not None and supports(indexer_query)
+
+
+def prepare_absorbed_training_inputs(mla, query, key, kv_compressed):
+    """Keep normal MLA inputs unless the selected provider supplies an adapter."""
+    if mla.config.dsa_kernel_backend in _BACKEND_MODULE_NAME_BY_BACKEND:
+        return None
+    if not use_fused_dsa_kernels(mla.config):
+        return None
+    prepare = getattr(_load_backend(mla.config), "prepare_absorbed_training_inputs", None)
+    if prepare is None:
+        return None
+    return prepare(mla, query, key, kv_compressed)
 
 
 def run_fused_qk_topk(
@@ -207,8 +256,16 @@ def run_fused_absorbed_sparse_attention(
     softmax_scale: float,
     v_channels: int,
     topk_length: Optional[Tensor] = None,
+    causal_bounds: Optional[Tuple[Tensor, Tensor]] = None,
 ) -> Optional[Tensor]:
     """Optional fused sparse-attention hook for backend-specific implementations."""
+    if causal_bounds is not None and config.context_parallel_size > 1:
+        cp_hook = getattr(_load_backend(config), "run_fused_cp_absorbed_sparse_attention", None)
+        if cp_hook is not None:
+            return cp_hook(
+                query, key, topk_indices, softmax_scale, v_channels, topk_length,
+                *causal_bounds, config.context_parallel_size,
+            )
     fn = _resolve_fused_hook(config, "run_fused_absorbed_sparse_attention")
     if fn is None:
         return None
