@@ -19,6 +19,8 @@ from typing import Optional, Tuple
 
 import torch
 
+from .packed_compat import supports_packed_gdn
+
 # Head dim the AscendC GDN kernels are built for.
 _SUPPORTED_HEAD_DIM = 128
 # Chunk size the AscendC GDN kernels are built for.
@@ -128,7 +130,19 @@ def chunk_gated_delta_rule(
     cu_seqlens: Optional[torch.Tensor] = None,
     head_first: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Run supported dense inputs on Ascend; delegate other inputs to FLA."""
+    """Run supported packed or dense inputs on Ascend and delegate other inputs to FLA."""
+    if (
+        cu_seqlens is not None
+        and initial_state is None
+        and not (head_first or output_final_state or use_qk_l2norm_in_kernel)
+        and supports_packed_gdn(q, k, v, g, beta, cu_seqlens)
+    ):
+        from .packed_gdn import _PackedGatedDeltaRule
+
+        if scale is None:
+            scale = k.shape[-1] ** -0.5
+        return _PackedGatedDeltaRule.apply(q, k, v, g, beta, scale, cu_seqlens), None
+
     supported = not head_first and _npu_kernels_support(
         q, k, v, g, beta, initial_state, output_final_state, cu_seqlens
     )
