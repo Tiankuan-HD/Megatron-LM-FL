@@ -5,11 +5,8 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
-def _online_stats(
-    X, Y, Stats, N: tl.constexpr, V: tl.constexpr, START: tl.constexpr, C: tl.constexpr
-):
-
+@triton.jit(do_not_specialize=["N"])
+def _online_stats(X, Y, Stats, N, V: tl.constexpr, START: tl.constexpr, C: tl.constexpr):
     chunk = tl.cdiv(N, tl.num_programs(0))
     begin = tl.program_id(0) * chunk
     end = tl.minimum(begin + chunk, N)
@@ -41,17 +38,9 @@ def _online_stats(
         tl.store(Stats + 2 * N + row, predicted)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N"])
 def _global_stats(
-    Stats,
-    Y,
-    Norm,
-    Loss,
-    N: tl.constexpr,
-    WORLD: tl.constexpr,
-    V: tl.constexpr,
-    B: tl.constexpr,
-    P: tl.constexpr,
+    Stats, Y, Norm, Loss, N, WORLD: tl.constexpr, V: tl.constexpr, B: tl.constexpr, P: tl.constexpr
 ):
     rows = tl.program_id(0) * B + tl.arange(0, B)
     ranks = tl.arange(0, P)
@@ -73,10 +62,8 @@ def _global_stats(
     tl.store(Loss + rows, loss, rows < N)
 
 
-@triton.jit
-def _backward_logits(
-    X, D, Y, Norm, Grad, N: tl.constexpr, V: tl.constexpr, START: tl.constexpr, C: tl.constexpr
-):
+@triton.jit(do_not_specialize=["N"])
+def _backward_logits(X, D, Y, Norm, Grad, N, V: tl.constexpr, START: tl.constexpr, C: tl.constexpr):
     chunk = tl.cdiv(N, tl.num_programs(0))
     begin = tl.program_id(0) * chunk
     end = tl.minimum(begin + chunk, N)

@@ -62,7 +62,7 @@ def test_supervised_tokens_match_dense_head(empty):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("count", [0, 7, 8, 9, 17])
+@pytest.mark.parametrize("count", [0, 1, 7, 8, 9, 16, 17])
 def test_npu_supervised_linear_cross_entropy(monkeypatch, count):
     """Compare selected rows before and after fusion, including a shared output weight."""
     from megatron.plugin.platform import get_platform
@@ -113,6 +113,9 @@ def test_npu_supervised_linear_cross_entropy(monkeypatch, count):
         x = torch.randn(8, 2, 128, device="npu", dtype=torch.bfloat16, requires_grad=True)
         positions = torch.arange(64, device="npu").view(2, 32)
         labels = (positions * 257) % 1024
+        if count == 16:
+            # Include the first and last label of each TP shard at an aligned row count.
+            labels = (positions // 2 % 4) * 256 + (positions % 2) * 255
         mask = (positions * 13) % 64 < count
         upstream = (positions.float() + 1) / 64
         projected, hooks = [], []
