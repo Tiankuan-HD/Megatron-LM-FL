@@ -113,7 +113,12 @@ def test_kernel_execution_error_propagates(monkeypatch):
     monkeypatch.setattr(P, "_optional_module", lambda name: SimpleNamespace(l2norm=kernel))
     with pytest.raises(ImportError, match="kernel execution failed"):
         P.l2norm(
-            SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(16, 128), numel=lambda: 2048)
+            SimpleNamespace(
+                device=SimpleNamespace(type="npu"),
+                dtype=torch.float32,
+                shape=(16, 128),
+                numel=lambda: 2048,
+            )
         )
 
 
@@ -133,14 +138,74 @@ def test_kernel_loading_retry_and_cache(monkeypatch):
 @pytest.mark.parametrize("rows", [7, 16, 17])
 def test_normalization_backend(monkeypatch, rows):
     native, fallback = Mock(), Mock()
+    monkeypatch.setattr(P, "_has_dynamic_l2norm", lambda: False)
     monkeypatch.setattr(P, "_optional_module", lambda name: SimpleNamespace(l2norm=native))
     monkeypatch.setitem(sys.modules, "fla.modules.l2norm", SimpleNamespace(l2norm=fallback))
     x = SimpleNamespace(
-        device=SimpleNamespace(type="npu"), shape=(rows, 128), numel=lambda: rows * 128
+        device=SimpleNamespace(type="npu"),
+        dtype=torch.bfloat16,
+        shape=(rows, 128),
+        numel=lambda: rows * 128,
     )
     selected = fallback if rows % 16 else native
     assert P.l2norm(x, eps=1e-5, output_dtype=torch.float32) is selected.return_value
     selected.assert_called_once_with(x, eps=1e-5, output_dtype=torch.float32)
+
+
+@pytest.mark.parametrize(
+    "device,dtype,width,disabled,use_fla",
+    [
+        ("npu", torch.bfloat16, 128, False, True),
+        ("npu", torch.float16, 128, False, True),
+        ("npu", torch.bfloat16, 128, True, False),
+        ("npu", torch.float32, 128, False, False),
+        ("npu", torch.bfloat16, 64, False, False),
+        ("cpu", torch.bfloat16, 128, False, True),
+    ],
+)
+def test_dynamic_normalization_dispatch(monkeypatch, device, dtype, width, disabled, use_fla):
+    native, fla = Mock(), Mock()
+    backend = SimpleNamespace(backend_type="triton_ascend", l2norm_fwd=Mock(), l2norm_bwd=Mock())
+    registry = SimpleNamespace(get_active=lambda: backend)
+    monkeypatch.setenv("FLA_DISABLE_BACKEND_DISPATCH", "1" if disabled else "0")
+    monkeypatch.setitem(
+        sys.modules, "fla.modules.backends", SimpleNamespace(modules_registry=registry)
+    )
+    monkeypatch.setitem(sys.modules, "fla.modules.l2norm", SimpleNamespace(l2norm=fla))
+    monkeypatch.setattr(P, "_optional_module", lambda name: SimpleNamespace(l2norm=native))
+    x = SimpleNamespace(
+        device=SimpleNamespace(type=device),
+        dtype=dtype,
+        shape=(1, 24688, 8, width),
+        numel=lambda: 24688 * 8 * width,
+    )
+    selected = fla if use_fla else native
+    assert P.l2norm(x, eps=1e-5, output_dtype=torch.float32) is selected.return_value
+    selected.assert_called_once_with(x, eps=1e-5, output_dtype=torch.float32)
+    (native if use_fla else fla).assert_not_called()
+
+
+def test_normalization_missing_backends(monkeypatch):
+    monkeypatch.delenv("FLA_DISABLE_BACKEND_DISPATCH", raising=False)
+    monkeypatch.setitem(sys.modules, "fla.modules.backends", None)
+    assert not P._has_dynamic_l2norm()
+    backend = SimpleNamespace(backend_type="triton_ascend", l2norm_fwd=Mock())
+    registry = SimpleNamespace(get_active=lambda: backend)
+    monkeypatch.setitem(
+        sys.modules, "fla.modules.backends", SimpleNamespace(modules_registry=registry)
+    )
+    assert not P._has_dynamic_l2norm()
+    fallback = Mock()
+    monkeypatch.setitem(sys.modules, "fla.modules.l2norm", SimpleNamespace(l2norm=fallback))
+    monkeypatch.setattr(P, "_optional_module", lambda name: None)
+    x = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        dtype=torch.bfloat16,
+        shape=(16, 128),
+        numel=lambda: 2048,
+    )
+    assert P.l2norm(x) is fallback.return_value
+    fallback.assert_called_once_with(x, eps=1e-6, output_dtype=None)
 
 
 @pytest.mark.parametrize(
@@ -239,9 +304,11 @@ def test_unsupported_input(supported_inputs, target, change):
 def test_npu_normalization_gradients(dtype, rows, record_property):
     if not hasattr(torch, "npu") or not torch.npu.is_available():
         pytest.skip("Ascend NPU required")
-    pytest.importorskip("fla_npu")
+    pytest.importorskip("fla.modules.l2norm")
     torch.manual_seed(153)
-    x = torch.randn((rows, 128), device="npu", dtype=dtype, requires_grad=True)
+    x = torch.randn((rows, 128), device="npu", dtype=dtype)
+    x[0].zero_()
+    x.requires_grad_()
     reference = x.detach().float().requires_grad_()
     expected = reference * (reference.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
     actual = P.l2norm(x)
@@ -251,7 +318,9 @@ def test_npu_normalization_gradients(dtype, rows, record_property):
     record_property("dtype", str(dtype))
     record_property("rows", rows)
     for name, result, ref in (("output", actual, expected), ("dx", dx, expected_dx)):
-        error = ((result.float() - ref).norm() / ref.norm()).item()
+        # The zero row's 1/sqrt(eps) gradient would dominate the other rows.
+        torch.testing.assert_close(result[0].float(), ref[0], rtol=0.006, atol=1e-5)
+        error = ((result[1:].float() - ref[1:]).norm() / ref[1:].norm()).item()
         record_property(name + "_relative_l2", error)
         assert torch.isfinite(result).all()
         assert error < 0.006

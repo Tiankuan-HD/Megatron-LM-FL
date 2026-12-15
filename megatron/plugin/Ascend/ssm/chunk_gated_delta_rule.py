@@ -35,13 +35,43 @@ def _optional_module(name):
         return None
 
 
+def _has_dynamic_l2norm() -> bool:
+    """Check whether FLA can dispatch both directions to its dynamic Ascend kernels."""
+    if os.environ.get("FLA_DISABLE_BACKEND_DISPATCH") == "1":
+        return False
+    try:
+        backends = importlib.import_module("fla.modules.backends")
+    except ModuleNotFoundError as error:
+        if error.name not in ("fla", "fla.modules", "fla.modules.backends"):
+            raise
+        return False
+    registry = getattr(backends, "modules_registry", None)
+    backend = registry.get_active() if registry is not None else None
+    return (
+        backend is not None
+        and backend.backend_type == "triton_ascend"
+        and hasattr(backend, "l2norm_fwd")
+        and hasattr(backend, "l2norm_bwd")
+    )
+
+
 def l2norm(x, eps=1e-6, output_dtype=None):
-    """Normalize NPU inputs with FLA-NPU and retain FLA elsewhere."""
-    # FLA-NPU's small-width backward processes complete tiles of 16 rows only.
-    if x.device.type == "npu" and (x.shape[-1] > 512 or x.numel() // x.shape[-1] % 16 == 0):
-        ops = _optional_module("fla_npu.ops.triton")
-        if ops is not None:
-            return ops.l2norm(x, eps=eps, output_dtype=output_dtype)
+    """Prefer FLA's dynamic row count for low-precision Ascend GDN heads."""
+    if x.device.type == "npu":
+        width = x.shape[-1]
+        # FLA-NPU's small-width backward processes complete tiles of 16 rows only.
+        can_use_static = width > 512 or (width > 0 and x.numel() // width % 16 == 0)
+        use_dynamic = (
+            can_use_static
+            and width == _SUPPORTED_HEAD_DIM
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and output_dtype in (None, x.dtype, torch.float32)
+            and _has_dynamic_l2norm()
+        )
+        if can_use_static and not use_dynamic:
+            ops = _optional_module("fla_npu.ops.triton")
+            if ops is not None:
+                return ops.l2norm(x, eps=eps, output_dtype=output_dtype)
     from fla.modules.l2norm import l2norm as original
 
     return original(x, eps=eps, output_dtype=output_dtype)
