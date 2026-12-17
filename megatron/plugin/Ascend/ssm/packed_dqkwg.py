@@ -29,7 +29,7 @@ def _dqkw_backward(
     h,
     do,
     dq,
-    dq_f32,
+    dg,
     dk_f32,
     dw,
     dv,
@@ -68,7 +68,7 @@ def _dqkw_backward(
     q += (bos * H + i_h // (HV // H)) * K
     k += (bos * H + i_h // (HV // H)) * K
     dq += (bos * HV + i_h) * K
-    dq_f32 += (bos * HV + i_h) * K
+    dg += (i_k * HV + i_h) * T_seq + bos
     dk_f32 += (bos * HV + i_h) * K
     dw += (bos * HV + i_h) * K
     dv += (bos * HV + i_h) * V
@@ -77,7 +77,8 @@ def _dqkw_backward(
     # The matrix always contains the masked rows as positive zeros.
     ds += (i_tg * HV + i_h).to(tl.int64) * 3 * BC * BC
     o_i = tl.arange(0, BC)
-    n_sub = BT // BC
+    # The packed path has two row tiles and three causal (r, c) pairs.
+    n_sub: tl.constexpr = BT // BC
     b_dw = tl.zeros([BT, BK], dtype=tl.float32)
     for i_v in range(tl.cdiv(V, BV)):
         p_h = tl.make_block_ptr(h, (V, K), (1, V), (i_v * BV, i_k * BK), (BV, BK), (0, 1))
@@ -95,7 +96,7 @@ def _dqkw_backward(
         i_tc = i_t * BT + c0 * BC
         p_zk = tl.make_block_ptr(dk_f32, (T, K), (HV * K, 1), (i_tc, i_k * BK), (BC, BK), (1, 0))
         tl.store(p_zk, tl.zeros([BC, BK], dtype=tl.float32), boundary_check=(0, 1))
-    for r in range(n_sub):
+    for r in tl.static_range(n_sub):
         i_tc_r = i_t * BT + r * BC
         m_r = i_tc_r + o_i < T
         b_dq_r = tl.zeros([BC, BK], dtype=tl.float32)
@@ -112,7 +113,7 @@ def _dqkw_backward(
         b_dq_r = b_dq_r * exp2(b_gr)[:, None] * scale
         p_q_r = tl.make_block_ptr(q, (T, K), (H * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0))
         b_q_r = tl.load(p_q_r, boundary_check=(0, 1))
-        for c in range(r + 1):
+        for c in tl.static_range(r + 1):
             i_tc_c = i_t * BT + c * BC
             m_c = i_tc_c + o_i < T
             if not READ_DS:
@@ -157,22 +158,18 @@ def _dqkw_backward(
                 )
                 tl.store(p_ds, b_ds)
         p_dq_r = tl.make_block_ptr(dq, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0))
-        p_dq_f32_r = tl.make_block_ptr(
-            dq_f32, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0)
-        )
+        p_partial = tl.make_block_ptr(dg, (T,), (1,), (i_tc_r,), (BC,), (0,))
         tl.store(p_dq_r, b_dq_r.to(p_dq_r.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_dq_f32_r, b_dq_r, boundary_check=(0, 1))
+        tl.store(p_partial, tl.sum(b_dq_r * b_q_r.to(tl.float32), axis=1), boundary_check=(0,))
 
 
 @triton.jit(do_not_specialize=["T"])
 def _gate_backward(
-    q,
     k,
     v,
     g,
     h,
     dh,
-    dq_f32,
     dk_f32,
     dg,
     cu_seqlens,
@@ -204,9 +201,7 @@ def _gate_backward(
     h += state
     dh += state
     v += (start * HV + head) * V
-    q += (start * H + head) * K
     k += (start * H + head) * K
-    dq_f32 += (start * HV + head) * K
     dk_f32 += (start * HV + head) * K
     dk_out += (start * HV + head) * K
 
@@ -215,7 +210,8 @@ def _gate_backward(
     corr = 0.0
     first = tl.zeros([BC, BK], dtype=tl.float32)
     second = tl.zeros([BC, BK], dtype=tl.float32)
-    for iv in range(tl.cdiv(V, BV)):
+    v_tiles: tl.constexpr = (V + BV - 1) // BV
+    for iv in tl.static_range(v_tiles):
         ph = tl.make_block_ptr(h, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
         slab_h = tl.load(ph).to(tl.float32)
         pdh = tl.make_block_ptr(dh, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
@@ -250,13 +246,9 @@ def _gate_backward(
         dk = inter + tl.load(pacc, boundary_check=(0,), padding_option="zero")
         pout = tl.make_block_ptr(dk_out, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
         tl.store(pout, dk.to(pout.dtype.element_ty), boundary_check=(0,))
-        # Preserve the diagnostic dK scratch observed by ds_reuse._run.
-        tl.store(pacc, dk, boundary_check=(0,))
-        pq = tl.make_block_ptr(q, (left, K), (H * K, 1), (base, ik * BK), (BC, BK), (1, 0))
-        pdq = tl.make_block_ptr(dq_f32, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
-        query = tl.load(pq, boundary_check=(0,), padding_option="zero").to(tl.float32)
-        dq = tl.load(pdq, boundary_check=(0,), padding_option="zero")
-        dgate = tl.sum(dq * query, axis=1) - tl.sum(dk * key, axis=1)
+        p_partial = tl.make_block_ptr(dg, (left,), (1,), (base,), (BC,), (0,))
+        partial = tl.load(p_partial, boundary_check=(0,), padding_option="zero")
+        dgate = partial - tl.sum(dk * key, axis=1)
         if c == 0:
             dg0 = dgate
         else:
@@ -336,19 +328,18 @@ def chunk_bwd_dqkwg_npu(
 
     batch, tokens, heads, width = q.shape
     dq, dk, dw = torch.empty_like(q), torch.empty_like(k), torch.empty_like(w)
-    dq_f32 = torch.empty_like(q, dtype=torch.float32)
     dk_f32 = torch.empty_like(k, dtype=torch.float32)
-    # A separate [head, token] partial for each 64-column key tile.
+    # Each K tile stages sum(dQ * Q) in its own dG slice. The gate kernel
+    # consumes both row blocks before overwriting them with the final partials.
     key_tiles = width // 64
     dg = g.new_empty(key_tiles, batch, heads, tokens)
     grid = (1, len(chunk_indices), heads)
     common = dict(
-        q=q,
         k=k,
         v=v,
         g=g.transpose(1, 2).contiguous(),
         h=h,
-        dq_f32=dq_f32,
+        dg=dg,
         dk_f32=dk_f32,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
@@ -367,6 +358,7 @@ def chunk_bwd_dqkwg_npu(
     ds = q.new_empty((len(chunk_indices), heads, 3, 32, 32))
     for tile in range(key_tiles):
         _dqkw_backward[grid](
+            q=q,
             ds=ds,
             READ_DS=tile == 1,
             do=do,
@@ -378,7 +370,7 @@ def chunk_bwd_dqkwg_npu(
             **common,
         )
     for tile in range(key_tiles):
-        _gate_backward[grid](dh=dh, dg=dg, dk_out=dk, K_OFFSET=tile, **common)
+        _gate_backward[grid](dh=dh, dk_out=dk, K_OFFSET=tile, **common)
 
     # Restore the original layout before the reduction across key tiles.
     return dq, dk, dw, dg.transpose(2, 3).contiguous().sum(0)
