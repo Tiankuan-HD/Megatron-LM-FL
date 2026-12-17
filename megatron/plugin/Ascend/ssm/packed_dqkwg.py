@@ -21,7 +21,7 @@ from fla.utils.ascend_ub_manager import ASCEND_MAX_GRID_DIM
 
 
 @triton.jit(do_not_specialize=["T"])
-def _chunk_bwd_kernel_dqkwg_npu(
+def _dqkw_backward(
     q,
     k,
     v,
@@ -37,6 +37,8 @@ def _chunk_bwd_kernel_dqkwg_npu(
     chunk_indices,
     scale,
     T,
+    ds,
+    READ_DS: tl.constexpr,
     H: tl.constexpr,
     HV: tl.constexpr,
     K: tl.constexpr,
@@ -71,6 +73,9 @@ def _chunk_bwd_kernel_dqkwg_npu(
     dw += (bos * HV + i_h) * K
     dv += (bos * HV + i_h) * V
     g_base = g + bos + i_h * T_seq
+    # Slot is the global chunk index. r+c enumerates (0,0),(1,0),(1,1).
+    # The matrix always contains the masked rows as positive zeros.
+    ds += (i_tg * HV + i_h).to(tl.int64) * 3 * BC * BC
     o_i = tl.arange(0, BC)
     n_sub = BT // BC
     b_dw = tl.zeros([BT, BK], dtype=tl.float32)
@@ -110,27 +115,34 @@ def _chunk_bwd_kernel_dqkwg_npu(
         for c in range(r + 1):
             i_tc_c = i_t * BT + c * BC
             m_c = i_tc_c + o_i < T
-            b_ds = tl.zeros([BC, BC], dtype=tl.float32)
-            for i_v in range(tl.cdiv(V, BV)):
-                p_do_r2 = tl.make_block_ptr(
-                    do, (T, V), (HV * V, 1), (i_tc_r, i_v * BV), (BC, BV), (1, 0)
-                )
-                p_v_c = tl.make_block_ptr(
-                    v, (T, V), (HV * V, 1), (i_tc_c, i_v * BV), (BC, BV), (1, 0)
-                )
-                b_do_r2 = tl.load(p_do_r2, boundary_check=(0, 1))
-                b_v_c = tl.load(p_v_c, boundary_check=(0, 1))
-                b_ds += tl.dot(b_do_r2, tl.trans(b_v_c), allow_tf32=False)
-            p_gc = tl.make_block_ptr(g_base, (T,), (1,), (i_tc_c,), (BC,), (0,))
-            b_gc = tl.load(p_gc, boundary_check=(0,)).to(tl.float32)
-            b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
-            if r == c:
-                m_blk = (o_i[:, None] >= o_i[None, :]) & (m_r[:, None] & m_c)
-            else:
-                m_blk = m_r[:, None] & m_c
+            if not READ_DS:
+                b_ds = tl.zeros([BC, BC], dtype=tl.float32)
+                for i_v in range(tl.cdiv(V, BV)):
+                    p_do_r2 = tl.make_block_ptr(
+                        do, (T, V), (HV * V, 1), (i_tc_r, i_v * BV), (BC, BV), (1, 0)
+                    )
+                    p_v_c = tl.make_block_ptr(
+                        v, (T, V), (HV * V, 1), (i_tc_c, i_v * BV), (BC, BV), (1, 0)
+                    )
+                    b_do_r2 = tl.load(p_do_r2, boundary_check=(0, 1))
+                    b_v_c = tl.load(p_v_c, boundary_check=(0, 1))
+                    b_ds += tl.dot(b_do_r2, tl.trans(b_v_c), allow_tf32=False)
+                p_gc = tl.make_block_ptr(g_base, (T,), (1,), (i_tc_c,), (BC,), (0,))
+                b_gc = tl.load(p_gc, boundary_check=(0,)).to(tl.float32)
+                b_ds = b_ds * exp2(b_gr[:, None] - b_gc[None, :]) * scale
+                if r == c:
+                    m_blk = (o_i[:, None] >= o_i[None, :]) & (m_r[:, None] & m_c)
+                else:
+                    m_blk = m_r[:, None] & m_c
             p_k_c = tl.make_block_ptr(k, (T, K), (H * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0))
             b_k_c = tl.load(p_k_c, boundary_check=(0, 1))
-            b_ds = tl.where(m_blk, b_ds, 0).to(b_k_c.dtype)
+            if READ_DS:
+                p_ds = tl.make_block_ptr(
+                    ds + (r + c) * BC * BC, (BC, BC), (BC, 1), (0, 0), (BC, BC), (1, 0)
+                )
+                b_ds = tl.load(p_ds)
+            else:
+                b_ds = tl.where(m_blk, b_ds, 0).to(b_k_c.dtype)
             b_dq_r += tl.dot(b_ds, b_k_c, allow_tf32=False)
             p_dk_acc = tl.make_block_ptr(
                 dk_f32, (T, K), (HV * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0)
@@ -139,6 +151,11 @@ def _chunk_bwd_kernel_dqkwg_npu(
             b_ds_dk = tl.dot(tl.trans(b_ds), b_q_r, allow_tf32=False)
             b_dk_acc += b_ds_dk
             tl.store(p_dk_acc, b_dk_acc, boundary_check=(0, 1))
+            if not READ_DS:
+                p_ds = tl.make_block_ptr(
+                    ds + (r + c) * BC * BC, (BC, BC), (BC, 1), (0, 0), (BC, BC), (1, 0)
+                )
+                tl.store(p_ds, b_ds)
         p_dq_r = tl.make_block_ptr(dq, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0))
         p_dq_f32_r = tl.make_block_ptr(
             dq_f32, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0)
@@ -148,7 +165,7 @@ def _chunk_bwd_kernel_dqkwg_npu(
 
 
 @triton.jit(do_not_specialize=["T"])
-def _chunk_bwd_kernel_dg_npu(
+def _gate_backward(
     q,
     k,
     v,
@@ -172,87 +189,88 @@ def _chunk_bwd_kernel_dg_npu(
     K_OFFSET: tl.constexpr,
     dk_out,
 ):
-    """dg kernel: b_dg_last + sum(dq*q) - sum(dk*k) from fp32 scratch."""
-    i_k = tl.program_id(0) + K_OFFSET
-    i_t = tl.program_id(1)
-    i_bh = tl.program_id(2)
-    i_h = i_bh
-    T_seq = T
-    i_tg = i_t
-    i_n, i_t = (
-        tl.load(chunk_indices + i_t * 2).to(tl.int32),
-        tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32),
-    )
-    bos, eos = (tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32))
-    T = eos - bos
-    v += (bos * HV + i_h) * V
-    h += (i_tg * HV + i_h).to(tl.int64) * K * V
-    dh += (i_tg * HV + i_h).to(tl.int64) * K * V
-    q += (bos * H + i_h // (HV // H)) * K
-    k += (bos * H + i_h // (HV // H)) * K
-    dq_f32 += (bos * HV + i_h) * K
-    dk_f32 += (bos * HV + i_h) * K
-    dg += i_k * T_seq * HV
-    dg += i_h * T_seq + bos
-    dk_out += (bos * HV + i_h) * K
-    g_base = g + bos + i_h * T_seq
-    o_i = tl.arange(0, BC)
-    n_sub = BT // BC
-    last_idx = min(i_t * BT + BT, T) - 1
-    b_g_last = tl.load(g_base + last_idx).to(tl.float32)
+    ik = tl.program_id(0) + K_OFFSET
+    slot = tl.program_id(1)
+    head = tl.program_id(2)
+    doc = tl.load(chunk_indices + 2 * slot).to(tl.int32)
+    block = tl.load(chunk_indices + 2 * slot + 1).to(tl.int32)
+    start = tl.load(cu_seqlens + doc).to(tl.int32) + block * BT
+    left = tl.load(cu_seqlens + doc + 1).to(tl.int32) - start
+    last = min(left, BT) - 1
+    g += head * T + start
+    dg += (ik * HV + head) * T + start
+    g_last = tl.load(g + last).to(tl.float32)
+    state = (slot * HV + head).to(tl.int64) * K * V
+    h += state
+    dh += state
+    v += (start * HV + head) * V
+    q += (start * H + head) * K
+    k += (start * H + head) * K
+    dq_f32 += (start * HV + head) * K
+    dk_f32 += (start * HV + head) * K
+    dk_out += (start * HV + head) * K
 
-    b_dg_last = 0.0
-    for i_v in range(tl.cdiv(V, BV)):
-        p_h = tl.make_block_ptr(h, (V, K), (1, V), (i_v * BV, i_k * BK), (BV, BK), (0, 1))
-        p_dh = tl.make_block_ptr(dh, (V, K), (1, V), (i_v * BV, i_k * BK), (BV, BK), (0, 1))
-        b_h = tl.load(p_h, boundary_check=(0, 1))
-        b_dh = tl.load(p_dh, boundary_check=(0, 1))
-        b_dg_last += tl.sum(b_h.to(tl.float32) * b_dh.to(tl.float32))
-    b_dg_last *= exp2(b_g_last)
-    for c in range(n_sub):
-        i_tc_c = i_t * BT + c * BC
-        m_c = i_tc_c + o_i < T
-        b_dk_pre = tl.zeros([BC, BK], dtype=tl.float32)
-        for i_v in range(tl.cdiv(V, BV)):
-            p_v = tl.make_block_ptr(v, (T, V), (HV * V, 1), (i_tc_c, i_v * BV), (BC, BV), (1, 0))
-            p_dh = tl.make_block_ptr(dh, (V, K), (1, V), (i_v * BV, i_k * BK), (BV, BK), (0, 1))
-            b_v = tl.load(p_v, boundary_check=(0, 1))
-            b_dh = tl.load(p_dh, boundary_check=(0, 1))
-            b_dk_pre += tl.dot(b_v.to(tl.float32), b_dh.to(tl.float32), allow_tf32=False)
-        p_k_c = tl.make_block_ptr(k, (T, K), (H * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0))
-        b_k_c = tl.load(p_k_c, boundary_check=(0, 1))
-        p_gc = tl.make_block_ptr(g_base, (T,), (1,), (i_tc_c,), (BC,), (0,))
-        b_gc = tl.load(p_gc, boundary_check=(0,)).to(tl.float32)
-        b_dk_pre = b_dk_pre * tl.where(m_c, exp2(-b_gc + b_g_last), 0)[:, None]
-        b_dg_last += tl.sum(b_dk_pre * b_k_c.to(tl.float32))
+    # A V slab now feeds the state term and both row blocks. Keep the
+    # original V=0 then V=64 reduction and FP32 operands in every dot.
+    corr = 0.0
+    first = tl.zeros([BC, BK], dtype=tl.float32)
+    second = tl.zeros([BC, BK], dtype=tl.float32)
+    for iv in range(tl.cdiv(V, BV)):
+        ph = tl.make_block_ptr(h, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
+        slab_h = tl.load(ph).to(tl.float32)
+        pdh = tl.make_block_ptr(dh, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
+        slab_dh = tl.load(pdh).to(tl.float32)
+        corr += tl.sum(slab_h * slab_dh)
+        pv0 = tl.make_block_ptr(v, (left, V), (HV * V, 1), (0, iv * BV), (BC, BV), (1, 0))
+        v0 = tl.load(pv0, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        first += tl.dot(v0, slab_dh, allow_tf32=False)
+        pv1 = tl.make_block_ptr(v, (left, V), (HV * V, 1), (BC, iv * BV), (BC, BV), (1, 0))
+        v1 = tl.load(pv1, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        second += tl.dot(v1, slab_dh, allow_tf32=False)
+    corr *= exp2(g_last)
 
-        # Preserve full precision for dG. Cast only the dK tensor returned to FLA.
-        p_acc = tl.make_block_ptr(dk_f32, (T, K), (HV * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0))
-        p_out = tl.make_block_ptr(dk_out, (T, K), (HV * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0))
-        b_final = b_dk_pre + tl.load(p_acc, boundary_check=(0, 1))
-        tl.store(p_out, b_final.to(p_out.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_acc, b_final, boundary_check=(0, 1))
-    tl.debug_barrier()
-
-    for r in range(n_sub):
-        i_tc_r = i_t * BT + r * BC
-        p_dq_r = tl.make_block_ptr(
-            dq_f32, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0)
-        )
-        p_dk_r = tl.make_block_ptr(
-            dk_f32, (T, K), (HV * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0)
-        )
-        p_q_r = tl.make_block_ptr(q, (T, K), (H * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0))
-        p_k_r = tl.make_block_ptr(k, (T, K), (H * K, 1), (i_tc_r, i_k * BK), (BC, BK), (1, 0))
-        b_dq_r = tl.load(p_dq_r, boundary_check=(0, 1))
-        b_dk_r = tl.load(p_dk_r, boundary_check=(0, 1))
-        b_q_r = tl.load(p_q_r, boundary_check=(0, 1)).to(tl.float32)
-        b_k_r = tl.load(p_k_r, boundary_check=(0, 1)).to(tl.float32)
-        b_dg_r = tl.sum(b_dq_r * b_q_r, axis=1) - tl.sum(b_dk_r * b_k_r, axis=1)
-        o_row = i_tc_r + o_i
-        b_dg_r = tl.where(o_row < last_idx, b_dg_r, b_dg_r + b_dg_last)
-        p_dg_r = tl.make_block_ptr(dg, (T,), (1,), (i_tc_r,), (BC,), (0,))
-        tl.store(p_dg_r, b_dg_r.to(p_dg_r.dtype.element_ty), boundary_check=(0,))
+    # Reduce both 32x64 tiles in the original order before adding corr,
+    # even when the second tile is all padding.
+    dg0 = tl.zeros([BC], dtype=tl.float32)
+    dg1 = tl.zeros([BC], dtype=tl.float32)
+    for c in tl.static_range(2):
+        base = c * BC
+        rows = base + tl.arange(0, BC)
+        if c == 0:
+            inter = first
+        else:
+            inter = second
+        pg = tl.make_block_ptr(g, (left,), (1,), (base,), (BC,), (0,))
+        gate = tl.load(pg, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        inter = inter * tl.where(rows < left, exp2(-gate + g_last), 0)[:, None]
+        pk = tl.make_block_ptr(k, (left, K), (H * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+        key = tl.load(pk, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        corr += tl.sum(inter * key)
+        pacc = tl.make_block_ptr(dk_f32, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+        dk = inter + tl.load(pacc, boundary_check=(0,), padding_option="zero")
+        pout = tl.make_block_ptr(dk_out, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+        tl.store(pout, dk.to(pout.dtype.element_ty), boundary_check=(0,))
+        # Preserve the diagnostic dK scratch observed by ds_reuse._run.
+        tl.store(pacc, dk, boundary_check=(0,))
+        pq = tl.make_block_ptr(q, (left, K), (H * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+        pdq = tl.make_block_ptr(dq_f32, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+        query = tl.load(pq, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        dq = tl.load(pdq, boundary_check=(0,), padding_option="zero")
+        dgate = tl.sum(dq * query, axis=1) - tl.sum(dk * key, axis=1)
+        if c == 0:
+            dg0 = dgate
+        else:
+            dg1 = dgate
+    for c in tl.static_range(2):
+        base = c * BC
+        rows = base + tl.arange(0, BC)
+        if c == 0:
+            dgate = dg0
+        else:
+            dgate = dg1
+        dgate = tl.where(rows < last, dgate, dgate + corr)
+        pdg = tl.make_block_ptr(dg, (left,), (1,), (base,), (BC,), (0,))
+        tl.store(pdg, dgate.to(pdg.dtype.element_ty), boundary_check=(0,))
 
 
 @input_guard
@@ -294,7 +312,7 @@ def chunk_bwd_dqkwg_npu(
         and dv is not None
         and q.shape == k.shape == v.shape == do.shape == w.shape == dv.shape
         and h.shape == dh.shape == (1, len(chunk_indices), 12, 128, 128)
-        and q.dtype == k.dtype == v.dtype == h.dtype == dh.dtype == torch.bfloat16
+        and all(t.dtype == torch.bfloat16 for t in (q, k, v, do, h, dh, w, dv))
         and _get_bc(64, 128, 128) == 32
         and _get_bk(128, 32) == _get_bv(128, 32) == 64
     ):
@@ -345,8 +363,12 @@ def chunk_bwd_dqkwg_npu(
         BV=64,
         num_warps=4,
     )
+    # The two K tiles share three causal 32x32 dS blocks per chunk and head.
+    ds = q.new_empty((len(chunk_indices), heads, 3, 32, 32))
     for tile in range(key_tiles):
-        _chunk_bwd_kernel_dqkwg_npu[grid](
+        _dqkw_backward[grid](
+            ds=ds,
+            READ_DS=tile == 1,
             do=do,
             dw=dw,
             dq=dq,
@@ -356,7 +378,7 @@ def chunk_bwd_dqkwg_npu(
             **common,
         )
     for tile in range(key_tiles):
-        _chunk_bwd_kernel_dg_npu[grid](dh=dh, dg=dg, dk_out=dk, K_OFFSET=tile, **common)
+        _gate_backward[grid](dh=dh, dg=dg, dk_out=dk, K_OFFSET=tile, **common)
 
     # Restore the original layout before the reduction across key tiles.
     return dq, dk, dw, dg.transpose(2, 3).contiguous().sum(0)

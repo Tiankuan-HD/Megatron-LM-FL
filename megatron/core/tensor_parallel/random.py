@@ -648,6 +648,7 @@ class CheckpointFunction(torch.autograd.Function):
         return (None, None) + grads
 
 
+@overridable
 def checkpoint(
     function: Callable[[Unpack[_Ts]], _R], distribute_saved_activations: bool, *args: Unpack[_Ts]
 ) -> _R:

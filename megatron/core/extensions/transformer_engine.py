@@ -955,6 +955,7 @@ class TELinear(te.pytorch.Linear):
             self.te_quant_params, self.training, is_context_quantized
         )
 
+    @overridable
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Forward."""
         _is_first_microbatch = (
@@ -1192,6 +1193,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             self.te_quant_params, self.training, is_context_quantized
         )
 
+    @overridable
     def forward(self, x):
         """Forward."""
         _is_first_microbatch = (

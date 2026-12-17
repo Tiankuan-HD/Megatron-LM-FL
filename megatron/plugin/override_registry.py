@@ -187,6 +187,30 @@ register(
 )
 
 register(
+    target="megatron.core.tensor_parallel.random.checkpoint",
+    impl="megatron.plugin.Ascend.tensor_parallel.recompute.checkpoint",
+    vendor="npu",
+)
+
+register(
+    target="megatron.core.extensions.transformer_engine.TELinear.forward",
+    impl="megatron.plugin.Ascend.tensor_parallel.sequence_linear.linear_forward",
+    vendor="npu",
+)
+
+register(
+    target="megatron.core.extensions.transformer_engine.TELayerNormColumnParallelLinear.forward",
+    impl="megatron.plugin.Ascend.tensor_parallel.sequence_linear.norm_linear_forward",
+    vendor="npu",
+)
+
+register(
+    target="megatron.core.optimizer.cpu_offloading.hybrid_optimizer.HybridDeviceOptimizer._register_param_copy_back_gpu_hook",
+    impl="megatron.plugin.Ascend.optimizer.copy_back.register_copy_back",
+    vendor="npu",
+)
+
+register(
     target="megatron.core.tensor_parallel.random._set_cuda_rng_state",
     impl="megatron.plugin.Ascend.tensor_parallel.random._set_cuda_rng_state",
     vendor="npu",
