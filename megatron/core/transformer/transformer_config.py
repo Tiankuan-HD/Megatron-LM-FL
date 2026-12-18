@@ -441,10 +441,11 @@ class TransformerConfig(ModelParallelConfig):
     A value greater than 1 enables cross-layer top-k sharing."""
     dsa_indexer_skip_topk_offset: int = 0
     """Layer offset for DSA cross-layer top-k sharing."""
-    dsa_kernel_backend: Literal["none", "cudnn"] | None = None
+    dsa_kernel_backend: str | None = None
     """Optional fused DSA kernel backend.
     When unset, DSv4 hybrid uses ``cudnn`` and other attention variants use ``none``.
     ``none`` disables fused DSA kernels. Explicit ``cudnn`` enables only that backend.
+    Explicit vendor backends are validated through the plugin registry.
     Unsupported DSA layouts continue to use the PyTorch fallback."""
 
     dsa_indexer_rope_interleaved: bool = False
@@ -1538,7 +1539,11 @@ class TransformerConfig(ModelParallelConfig):
             )
         ######## FlagScale Begin ########
         elif self.experimental_attention_variant == "dsa":
-            _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
+            from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
+                validate_dsa_kernel_backend,
+            )
+
+            validate_dsa_kernel_backend(self)
             if self.dsa_indexer_topk_freq < 1:
                 raise ValueError(
                     f"dsa_indexer_topk_freq must be positive, got {self.dsa_indexer_topk_freq}."

@@ -442,3 +442,14 @@ register(
     impl="megatron.plugin.Ascend.optimizer.chunked_optimizer_state_offload.validate_optimizer_state_offload_args",
     vendor="npu",
 )
+
+# Explicit default keeps the single-vendor fallback inactive before platform selection.
+register(
+    target="megatron.core.transformer.experimental_attention_variant.dsa_kernels.get_plugin_dsa_backend",
+    impl="megatron.core.transformer.experimental_attention_variant.dsa_kernels._no_plugin_dsa_backend",
+)
+register(
+    target="megatron.core.transformer.experimental_attention_variant.dsa_kernels.get_plugin_dsa_backend",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.dsa.get_plugin_dsa_backend",
+    vendor="npu",
+)
