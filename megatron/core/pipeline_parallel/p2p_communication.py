@@ -406,7 +406,7 @@ class P2PCommunicator:
             assert wait_on_reqs
             p2p_func = _batched_p2p_ops
         else:
-            p2p_func = _p2p_ops
+            p2p_func = getattr(plan, "p2p_ops", _p2p_ops)
 
         ######## FlagScale Begin ########
         if group is not None:
