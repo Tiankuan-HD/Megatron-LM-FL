@@ -92,10 +92,6 @@ def _dqkw_backward(
 
     # Accumulate only the intra-chunk dK term here. The dG kernel already
     # computes the inter-chunk product and can finish dK without a second dot.
-    for c0 in range(n_sub):
-        i_tc = i_t * BT + c0 * BC
-        p_zk = tl.make_block_ptr(dk_f32, (T, K), (HV * K, 1), (i_tc, i_k * BK), (BC, BK), (1, 0))
-        tl.store(p_zk, tl.zeros([BC, BK], dtype=tl.float32), boundary_check=(0, 1))
     for r in tl.static_range(n_sub):
         i_tc_r = i_t * BT + r * BC
         m_r = i_tc_r + o_i < T
@@ -148,7 +144,11 @@ def _dqkw_backward(
             p_dk_acc = tl.make_block_ptr(
                 dk_f32, (T, K), (HV * K, 1), (i_tc_c, i_k * BK), (BC, BK), (1, 0)
             )
-            b_dk_acc = tl.load(p_dk_acc, boundary_check=(0, 1))
+            # The diagonal is the first write for each column of the causal tile.
+            if r == c:
+                b_dk_acc = tl.zeros([BC, BK], dtype=tl.float32)
+            else:
+                b_dk_acc = tl.load(p_dk_acc, boundary_check=(0, 1), padding_option="zero")
             b_ds_dk = tl.dot(tl.trans(b_ds), b_q_r, allow_tf32=False)
             b_dk_acc += b_ds_dk
             tl.store(p_dk_acc, b_dk_acc, boundary_check=(0, 1))
@@ -183,10 +183,8 @@ def _gate_backward(
     BC: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    K_OFFSET: tl.constexpr,
     dk_out,
 ):
-    ik = tl.program_id(0) + K_OFFSET
     slot = tl.program_id(1)
     head = tl.program_id(2)
     doc = tl.load(chunk_indices + 2 * slot).to(tl.int32)
@@ -195,7 +193,7 @@ def _gate_backward(
     left = tl.load(cu_seqlens + doc + 1).to(tl.int32) - start
     last = min(left, BT) - 1
     g += head * T + start
-    dg += (ik * HV + head) * T + start
+    dg += head * T + start
     g_last = tl.load(g + last).to(tl.float32)
     state = (slot * HV + head).to(tl.int64) * K * V
     h += state
@@ -205,64 +203,76 @@ def _gate_backward(
     dk_f32 += (start * HV + head) * K
     dk_out += (start * HV + head) * K
 
-    # A V slab now feeds the state term and both row blocks. Keep the
-    # original V=0 then V=64 reduction and FP32 operands in every dot.
-    corr = 0.0
-    first = tl.zeros([BC, BK], dtype=tl.float32)
-    second = tl.zeros([BC, BK], dtype=tl.float32)
-    v_tiles: tl.constexpr = (V + BV - 1) // BV
-    for iv in tl.static_range(v_tiles):
-        ph = tl.make_block_ptr(h, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
-        slab_h = tl.load(ph).to(tl.float32)
-        pdh = tl.make_block_ptr(dh, (V, K), (1, V), (iv * BV, ik * BK), (BV, BK), (0, 1))
-        slab_dh = tl.load(pdh).to(tl.float32)
-        corr += tl.sum(slab_h * slab_dh)
-        pv0 = tl.make_block_ptr(v, (left, V), (HV * V, 1), (0, iv * BV), (BC, BV), (1, 0))
-        v0 = tl.load(pv0, boundary_check=(0,), padding_option="zero").to(tl.float32)
-        first += tl.dot(v0, slab_dh, allow_tf32=False)
-        pv1 = tl.make_block_ptr(v, (left, V), (HV * V, 1), (BC, iv * BV), (BC, BV), (1, 0))
-        v1 = tl.load(pv1, boundary_check=(0,), padding_option="zero").to(tl.float32)
-        second += tl.dot(v1, slab_dh, allow_tf32=False)
-    corr *= exp2(g_last)
-
-    # Reduce both 32x64 tiles in the original order before adding corr,
-    # even when the second tile is all padding.
-    dg0 = tl.zeros([BC], dtype=tl.float32)
-    dg1 = tl.zeros([BC], dtype=tl.float32)
-    for c in tl.static_range(2):
-        base = c * BC
-        rows = base + tl.arange(0, BC)
-        if c == 0:
-            inter = first
+    # Stack the two independent 32-row products. Keep the summation axis at BV=64.
+    corr0 = 0.0
+    corr1 = 0.0
+    product = tl.zeros([BT, K], dtype=tl.float32)
+    for iv in tl.static_range(2):
+        pdh = tl.make_block_ptr(dh, (V, K), (1, V), (iv * BV, 0), (BV, K), (0, 1))
+        slab = tl.load(pdh).to(tl.float32)
+        for j in tl.static_range(2):
+            # H*dH is still reduced separately on two 64x64 slabs.
+            ph = tl.make_block_ptr(h, (V, K), (1, V), (iv * BV, j * BK), (BV, BK), (0, 1))
+            slab_h = tl.load(ph).to(tl.float32)
+            half = tl.extract_slice(slab, (0, j * BK), (BV, BK), (1, 1))
+            if j == 0:
+                corr0 += tl.sum(slab_h * half)
+            else:
+                corr1 += tl.sum(slab_h * half)
+        pv = tl.make_block_ptr(v, (left, V), (HV * V, 1), (0, iv * BV), (BT, BV), (1, 0))
+        vec = tl.load(pv, boundary_check=(0,), padding_option="zero").to(tl.float32)
+        product += tl.dot(vec, slab, allow_tf32=False)
+    rowmajor = tl.reshape(product, (BT * K,))
+    first = tl.reshape(tl.extract_slice(rowmajor, (0,), (BC * K,), (1,)), (BC, K))
+    second = tl.reshape(tl.extract_slice(rowmajor, (BC * K,), (BC * K,), (1,)), (BC, K))
+    # The two dG partials stay independent until the original torch.sum.
+    for ik in tl.static_range(2):
+        if ik == 0:
+            corr = corr0 * exp2(g_last)
         else:
-            inter = second
-        pg = tl.make_block_ptr(g, (left,), (1,), (base,), (BC,), (0,))
-        gate = tl.load(pg, boundary_check=(0,), padding_option="zero").to(tl.float32)
-        inter = inter * tl.where(rows < left, exp2(-gate + g_last), 0)[:, None]
-        pk = tl.make_block_ptr(k, (left, K), (H * K, 1), (base, ik * BK), (BC, BK), (1, 0))
-        key = tl.load(pk, boundary_check=(0,), padding_option="zero").to(tl.float32)
-        corr += tl.sum(inter * key)
-        pacc = tl.make_block_ptr(dk_f32, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
-        dk = inter + tl.load(pacc, boundary_check=(0,), padding_option="zero")
-        pout = tl.make_block_ptr(dk_out, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0))
-        tl.store(pout, dk.to(pout.dtype.element_ty), boundary_check=(0,))
-        p_partial = tl.make_block_ptr(dg, (left,), (1,), (base,), (BC,), (0,))
-        partial = tl.load(p_partial, boundary_check=(0,), padding_option="zero")
-        dgate = partial - tl.sum(dk * key, axis=1)
-        if c == 0:
-            dg0 = dgate
-        else:
-            dg1 = dgate
-    for c in tl.static_range(2):
-        base = c * BC
-        rows = base + tl.arange(0, BC)
-        if c == 0:
-            dgate = dg0
-        else:
-            dgate = dg1
-        dgate = tl.where(rows < last, dgate, dgate + corr)
-        pdg = tl.make_block_ptr(dg, (left,), (1,), (base,), (BC,), (0,))
-        tl.store(pdg, dgate.to(pdg.dtype.element_ty), boundary_check=(0,))
+            corr = corr1 * exp2(g_last)
+        # Reduce both 32x64 tiles in the original order before adding corr,
+        # even when the second tile is all padding.
+        dg0 = tl.zeros([BC], dtype=tl.float32)
+        dg1 = tl.zeros([BC], dtype=tl.float32)
+        for c in tl.static_range(2):
+            base = c * BC
+            rows = base + tl.arange(0, BC)
+            if c == 0:
+                inter = tl.extract_slice(first, (0, ik * BK), (BC, BK), (1, 1))
+            else:
+                inter = tl.extract_slice(second, (0, ik * BK), (BC, BK), (1, 1))
+            pg = tl.make_block_ptr(g, (left,), (1,), (base,), (BC,), (0,))
+            gate = tl.load(pg, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            inter = inter * tl.where(rows < left, exp2(-gate + g_last), 0)[:, None]
+            pk = tl.make_block_ptr(k, (left, K), (H * K, 1), (base, ik * BK), (BC, BK), (1, 0))
+            key = tl.load(pk, boundary_check=(0,), padding_option="zero").to(tl.float32)
+            corr += tl.sum(inter * key)
+            pacc = tl.make_block_ptr(
+                dk_f32, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0)
+            )
+            dk = inter + tl.load(pacc, boundary_check=(0,), padding_option="zero")
+            pout = tl.make_block_ptr(
+                dk_out, (left, K), (HV * K, 1), (base, ik * BK), (BC, BK), (1, 0)
+            )
+            tl.store(pout, dk.to(pout.dtype.element_ty), boundary_check=(0,))
+            p_partial = tl.make_block_ptr(dg + ik * HV * T, (left,), (1,), (base,), (BC,), (0,))
+            partial = tl.load(p_partial, boundary_check=(0,), padding_option="zero")
+            dgate = partial - tl.sum(dk * key, axis=1)
+            if c == 0:
+                dg0 = dgate
+            else:
+                dg1 = dgate
+        for c in tl.static_range(2):
+            base = c * BC
+            rows = base + tl.arange(0, BC)
+            if c == 0:
+                dgate = dg0
+            else:
+                dgate = dg1
+            dgate = tl.where(rows < last, dgate, dgate + corr)
+            pdg = tl.make_block_ptr(dg + ik * HV * T, (left,), (1,), (base,), (BC,), (0,))
+            tl.store(pdg, dgate.to(pdg.dtype.element_ty), boundary_check=(0,))
 
 
 @input_guard
@@ -369,8 +379,14 @@ def chunk_bwd_dqkwg_npu(
             K_OFFSET=tile,
             **common,
         )
-    for tile in range(key_tiles):
-        _gate_backward[grid](dh=dh, dk_out=dk, K_OFFSET=tile, **common)
+    # Bound each two-tile gate launch. Only state and index slots are local
+    # to the stripe. Document offsets still address the full token tensors.
+    stripe_chunks = 224
+    for start in range(0, len(chunk_indices), stripe_chunks):
+        count = min(stripe_chunks, len(chunk_indices) - start)
+        common["h"] = h.narrow(1, start, count)
+        common["chunk_indices"] = chunk_indices.narrow(0, start, count)
+        _gate_backward[(1, count, heads)](dh=dh.narrow(1, start, count), dk_out=dk, **common)
 
     # Restore the original layout before the reduction across key tiles.
     return dq, dk, dw, dg.transpose(2, 3).contiguous().sum(0)
