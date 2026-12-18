@@ -442,3 +442,9 @@ register(
     impl="megatron.plugin.Ascend.optimizer.chunked_optimizer_state_offload.validate_optimizer_state_offload_args",
     vendor="npu",
 )
+
+register(
+    target="megatron.core.pipeline_parallel.schedules.build_pipeline_shape_plan",
+    impl="megatron.plugin.Ascend.packed_shape_plan.begin",
+    vendor="npu",
+)

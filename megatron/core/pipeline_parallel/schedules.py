@@ -26,6 +26,7 @@ from megatron.core.process_groups_config import (
 from megatron.core.transformer.cuda_graphs import create_cudagraphs, set_current_microbatch
 from megatron.core.transformer.moe.paged_stash import paged_stash_reset
 from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
+from megatron.plugin.decorators import overridable
 
 ######## FlagScale Begin ########
 from megatron.plugin.platform import get_platform
@@ -920,6 +921,12 @@ def get_pp_rank_microbatches(
     )
 
 
+@overridable
+def build_pipeline_shape_plan(config, table, stage, pp, cp, tp, shape, forward_only):
+    """Return an optional shape plan. Default to the standard wire protocol."""
+    return None
+
+
 def get_schedule_table(num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage):
     """Get the schedule table for PP scheduling."""
     schedule_table = []
@@ -1199,6 +1206,10 @@ def forward_backward_pipelining_with_interleaving(
     # model_chunk_id        | 0 0 0 1 1 1 0 0 1 1
     # Both tables are indexed with virtual_microbatch_id.
     microbatch_id_table, model_chunk_id_table = zip(*schedule_table)
+    p2p_communicator.pack_plan = build_pipeline_shape_plan(
+        config, schedule_table, pipeline_parallel_rank, pipeline_parallel_size,
+        cp_group.size(), tp_group.size(), tensor_shape, forward_only
+    )
 
     def get_model_chunk_id(virtual_microbatch_id, forward):
         """Helper method to get the model chunk ID given the iteration number."""
@@ -2068,6 +2079,11 @@ def forward_backward_pipelining_with_interleaving(
         create_cudagraphs()
     nvtx_range_pop(suffix="misc")
 
+    if p2p_communicator.pack_plan is not None:
+        p2p_communicator.pack_plan.finish()
+        if tp_group.rank() == 0:
+            print(f"[pack-pp] calls={p2p_communicator.pack_plan.calls} audit={p2p_communicator.pack_plan.audit}", flush=True)
+        p2p_communicator.pack_plan = None
     return forward_data_store
 
 
