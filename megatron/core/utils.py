@@ -2092,7 +2092,7 @@ def get_batch_on_this_tp_rank(
     cp_size: int,
     tp_rank: int,
     micro_batch_size: int,
-    seq_length: int,
+    seq_length: int | None,
     mtp_on_this_rank: bool,
     pipeline_model_parallel_size: int = 1,
     is_pipeline_first_stage: bool = False,
@@ -2107,10 +2107,9 @@ def get_batch_on_this_tp_rank(
     identical data before the forward pass. The set of tensors broadcast depends
     on the pipeline stage and whether SFT / hybrid-CP modes are active.
 
-    For SFT and hybrid-CP, variable-length metadata (``cu_seqlens``,
-    ``cu_seqlens_padded``) is broadcast using a length-prefixed protocol: TP
-    rank 0 first sends the numel, then the tensor itself, so receivers can
-    allocate the correct buffer size.
+    With dynamic SFT, a single header carries the token width and the sizes of
+    both prefix arrays. Fixed-width SFT and hybrid-CP send each array's size
+    immediately before its contents.
 
     For hybrid-CP, the sequence length may differ per micro-batch (since it
     depends on `local_cp_size`), so the actual sequence length is broadcast
@@ -2131,8 +2130,8 @@ def get_batch_on_this_tp_rank(
         cp_size (int): Context-parallel world size.
         tp_rank (int): This rank's position within the TP group.
         micro_batch_size (int): Micro-batch size (number of samples).
-        seq_length (int): Sequence length used for allocating receive buffers
-            (ignored under hybrid-CP where it is broadcast dynamically).
+        seq_length (int, optional): Receive buffer width. Pass None for dynamic
+            packed SFT. Hybrid-CP uses its own width exchange.
         mtp_on_this_rank (bool): Whether Multi-Token Prediction layers are
             active on this rank (affects which tensors are needed).
         pipeline_model_parallel_size (int): Number of pipeline-parallel stages.
@@ -2154,12 +2153,21 @@ def get_batch_on_this_tp_rank(
 
     device = cur_platform.device(cur_platform.current_device())
 
+    packed_header = seq_length is None and not is_hybrid_cp
+    if packed_header and not is_sft:
+        raise ValueError("A dynamic packed width requires SFT")
+
     if tp_rank == 0:
+        if packed_header:
+            sizes = [batch['tokens'].size(1)]
+            for key in ('cu_seqlens', 'cu_seqlens_padded'):
+                sizes.append(0 if batch[key] is None else batch[key].numel())
+            _broadcast(torch.tensor(sizes, dtype=torch.int64, device=device))
 
         def _broadcast_cu_seqlens(cu_seqlens):
             n = 0 if cu_seqlens is None else int(cu_seqlens.numel())
-            n_tensor = torch.tensor(n, dtype=torch.int64, device=device)
-            _broadcast(n_tensor)
+            if not packed_header:
+                _broadcast(torch.tensor(n, dtype=torch.int64, device=device))
 
             if n > 0:
                 assert isinstance(
@@ -2235,6 +2243,12 @@ def get_batch_on_this_tp_rank(
             _broadcast_cu_seqlens(batch['cu_seqlens_padded'])
 
     else:
+        cu_size = padded_size = None
+        if packed_header:
+            sizes = torch.empty(3, dtype=torch.int64, device=device)
+            _broadcast(sizes)
+            seq_length, cu_size, padded_size = sizes.tolist()
+
         if is_hybrid_cp:
             hybrid_cp_seq_length = torch.tensor(0, dtype=torch.int32, device=device)
             _broadcast(hybrid_cp_seq_length)
@@ -2262,10 +2276,11 @@ def get_batch_on_this_tp_rank(
         if is_hybrid_cp:
             local_cp_size = torch.empty(1, dtype=torch.int32, device=device)
 
-        def _broadcast_cu_seqlens():
-            n = torch.empty((), dtype=torch.int64, device=device)
-            _broadcast(n)
-            n = int(n.item())
+        def _broadcast_cu_seqlens(n):
+            if n is None:
+                size = torch.empty((), dtype=torch.int64, device=device)
+                _broadcast(size)
+                n = int(size.item())
 
             if n == 0:
                 return None
@@ -2286,9 +2301,9 @@ def get_batch_on_this_tp_rank(
             _broadcast(loss_mask)
             _broadcast(position_ids)
             if is_sft or is_hybrid_cp:
-                cu_seqlens = _broadcast_cu_seqlens()
+                cu_seqlens = _broadcast_cu_seqlens(cu_size)
                 _broadcast(max_seqlen)
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens(padded_size)
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
             if is_hybrid_cp:
@@ -2307,9 +2322,9 @@ def get_batch_on_this_tp_rank(
             _broadcast(tokens)
             _broadcast(position_ids)
             if is_sft:
-                cu_seqlens = _broadcast_cu_seqlens()
+                cu_seqlens = _broadcast_cu_seqlens(cu_size)
                 _broadcast(max_seqlen)
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens(padded_size)
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2320,9 +2335,9 @@ def get_batch_on_this_tp_rank(
             _broadcast(labels)
             _broadcast(loss_mask)
             if is_sft:
-                cu_seqlens = _broadcast_cu_seqlens()
+                cu_seqlens = _broadcast_cu_seqlens(cu_size)
                 _broadcast(max_seqlen)
-                cu_seqlens_padded = _broadcast_cu_seqlens()
+                cu_seqlens_padded = _broadcast_cu_seqlens(padded_size)
             if create_attention_mask_in_dataloader:
                 _broadcast(attention_mask)
 
@@ -2333,9 +2348,9 @@ def get_batch_on_this_tp_rank(
             loss_mask = None
             position_ids = None
 
-            cu_seqlens = _broadcast_cu_seqlens()
+            cu_seqlens = _broadcast_cu_seqlens(cu_size)
             _broadcast(max_seqlen)
-            cu_seqlens_padded = _broadcast_cu_seqlens()
+            cu_seqlens_padded = _broadcast_cu_seqlens(padded_size)
 
         batch = {
             'tokens': tokens,

@@ -18,11 +18,6 @@ def manifest(root):
     return json.loads((Path(root) / "steps.json").read_text())
 
 
-def indices(row, dp, mode):
-    key = "balanced" if mode in ("dp", "check", "all") else "local"
-    return row[key][dp]
-
-
 @lru_cache(maxsize=None)
 def _payload_stream(device):
     stream = torch.npu.Stream(device=device)
@@ -177,21 +172,23 @@ class ShapePlan:
 
 
 def begin(config, table, stage, pp, cp, tp, shape, forward_only):
-    mode = os.environ.get("PACK_MODE")
-    if mode not in ("check", "all", "shape") or forward_only:
+    """Use the training cache for compatible packed schedules, otherwise exchange shapes."""
+    root = os.getenv("PACK_DIR")
+    if not root or forward_only or not config.variable_seq_lengths or not config.sequence_parallel:
         return None
     from megatron.core import parallel_state as ps
     from megatron.training import get_args
 
     args = get_args()
+    # Each cached length describes one unsplit THD pack.
+    if not getattr(args, "sft_online_packing", False) or cp != 1 or shape[1] != 1:
+        return None
     world = ps.get_data_parallel_world_size()
     size = args.global_batch_size
-    if (cp != 1 or shape[1] != 1 or not config.variable_seq_lengths or not config.sequence_parallel
-            or args.consumed_train_samples % size or args.rampup_batch_size
-            or not args.sft_online_packing or args.num_workers != 1):
-        raise ValueError("Incompatible packed pipeline settings")
+    if args.consumed_train_samples % size or args.rampup_batch_size:
+        raise ValueError("Packed replay requires a fixed step boundary")
     step = args.consumed_train_samples // size
-    row = manifest(os.environ["PACK_DIR"])[step]
+    row = manifest(root)[step]
     meta = row["settings"]
     if (meta["dp"] != world or meta["count"] * world != size or meta["alignment"] != tp
             or meta["capacity"] != shape[0] * tp or meta["seed"] != args.seed
@@ -199,8 +196,8 @@ def begin(config, table, stage, pp, cp, tp, shape, forward_only):
             or meta["window"] != args.sft_packing_window_size):
         raise ValueError("Incompatible pack manifest")
     dp = ps.get_data_parallel_rank()
-    lengths = [row["lengths"][i] for i in indices(row, dp, mode)]
+    lengths = [row["lengths"][i] for i in row["balanced"][dp]]
     return ShapePlan(
-        lengths, table, stage, mode == "check" or step == 0, pp, tp, shape,
+        lengths, table, stage, step == 0, pp, tp, shape,
         config=config, pp_group=ps.get_pipeline_model_parallel_group(check_initialized=False),
     )
