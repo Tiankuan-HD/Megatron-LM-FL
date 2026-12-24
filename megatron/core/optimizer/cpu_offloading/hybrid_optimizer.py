@@ -87,7 +87,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
 
-    def _set_sub_optimizer_grads(self):
+    def _set_sub_optimizer_grads(self, cpu_optimizers=None):
         if self.param_update_in_fp32:
             for param in self.param_to_fp32_param:
                 if param in self.gpu_params_map_cpu_copy:
@@ -103,7 +103,9 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     fp32_param.requires_grad = False
 
         # Sync the grads from GPU to CPU.
-        for optimizer in self.cpu_optimizers:
+        if cpu_optimizers is None:
+            cpu_optimizers = self.cpu_optimizers
+        for optimizer in cpu_optimizers:
             for param in _param_generator(optimizer):
                 gpu_param = self.cpu_copys_map_gpu_param[param]
                 grad = getattr(gpu_param, "decoupled_grad", gpu_param.grad)
@@ -170,7 +172,16 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         # Sync param_groups to sub-optimizers before each step to make sure
         # the lr, wd, etc. are up-to-date.
         self._sync_hdo_param_groups_to_sub_optimizers()
+        self._step_sub_optimizers(closure)
 
+        # Sync state and param_groups to HDO after each step.
+        # NOTE: It is possible for the optimizer to change the properties
+        #   in param_groups.
+        self._sync_sub_optimizers_state_to_hdo()
+
+    @overridable
+    def _step_sub_optimizers(self, closure=None):
+        """Transfer gradients and step the optimizers in their original order."""
         ######## FlagScale Begin ########
         self._d2h_stream.wait_stream(cur_platform.current_stream())
         with cur_platform.stream(self._d2h_stream):
@@ -186,11 +197,6 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             if d2h_event is not None:
                 d2h_event.synchronize()
             cpu_optimizer.step(closure)
-
-        # Sync state and param_groups to HDO after each step.
-        # NOTE: It is possible for the optimizer to change the properties
-        #   in param_groups.
-        self._sync_sub_optimizers_state_to_hdo()
 
     def _init_sub_optimizers(self):
         (

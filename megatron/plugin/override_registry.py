@@ -205,6 +205,12 @@ register(
 )
 
 register(
+    target="megatron.core.optimizer.cpu_offloading.hybrid_optimizer.HybridDeviceOptimizer._step_sub_optimizers",
+    impl="megatron.plugin.Ascend.optimizer.bounded_cpu.step_sub_optimizers",
+    vendor="npu",
+)
+
+register(
     target="megatron.core.optimizer.cpu_offloading.hybrid_optimizer.HybridDeviceOptimizer._register_param_copy_back_gpu_hook",
     impl="megatron.plugin.Ascend.optimizer.copy_back.register_copy_back",
     vendor="npu",
