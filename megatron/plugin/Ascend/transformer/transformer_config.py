@@ -1552,6 +1552,7 @@ class NPUTransformerConfig(TransformerConfig):
             if len(self.recompute_modules) > 0:
                 allowed_modules = {
                     "core_attn",
+                    "gdn",
                     "moe_act",
                     "layernorm",
                     "mla_up_proj",
