@@ -606,6 +606,14 @@ class PatchesManager:
 
 
 def registry_patch():
+    # On some Ascend installations the CUDA compatibility shim makes both
+    # Triton drivers appear active. Only pin the driver for opted-in jobs.
+    if os.environ.get("MG_FL_NPU_TRITON_DRIVER") == "1":
+        import triton
+        from triton.backends.ascend.driver import NPUDriver
+
+        triton.runtime.driver.set_active(NPUDriver())
+
     PatchesManager.register_patch('torch.compile', dummy_compile)
     PatchesManager.register_patch('torch.jit.script', dummy_compile)
     PatchesManager.register_patch('torch.nn.parameter.Parameter.type', type_wrapper)
