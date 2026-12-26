@@ -186,12 +186,7 @@ def _expert_rejection(layer, x):
     local = dispatcher.num_local_experts
     hidden, ffn = config.hidden_size, config.moe_ffn_hidden_size
     for linear, expected, inputs, outputs in (
-        (
-            experts.linear_fc1,
-            TEColumnParallelGroupedLinear,
-            hidden,
-            2 * ffn,
-        ),
+        (experts.linear_fc1, TEColumnParallelGroupedLinear, hidden, 2 * ffn),
         (experts.linear_fc2, TERowParallelGroupedLinear, ffn, hidden),
     ):
         if (
