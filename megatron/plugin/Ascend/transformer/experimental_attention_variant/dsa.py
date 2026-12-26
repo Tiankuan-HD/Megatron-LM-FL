@@ -14,11 +14,11 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
 
         return original.__wrapped__(x)
 
-    from transformer_engine.plugin.core.manager import get_default_manager
+    from .hadamard import _hadamard_transform
 
     assert (
         x.dtype == torch.bfloat16
     ), f"rotate_activation only support bf16 input, but got {x.dtype}"
     if x.numel() == 0:
         return x.clone()
-    return get_default_manager().call("hadamard_transform", x, scale=x.size(-1) ** -0.5)
+    return _hadamard_transform(x, scale=x.size(-1) ** -0.5)
