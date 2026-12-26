@@ -7,7 +7,10 @@ from typing import Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
+from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+    fused_mla_rope_inplace,
+    fused_mla_rope_out_of_place,
+)
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 from megatron.plugin.decorators import overridable
 
@@ -15,9 +18,34 @@ from . import packed_layout, packed_sparse_attention
 
 
 @overridable
-def apply_dsv4_rope(operation, t, *args, **kwargs):
-    """Apply the caller's fused rotation to a DSv4 activation."""
-    return operation(t, *args, **kwargs)
+def apply_dsv4_rope(
+    t: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    nope_dim: int,
+    emb_dim: int,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cp_rank: int = 0,
+    cp_size: int = 1,
+    *,
+    inverse: bool = False,
+    position_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Rotate DSv4 channel pairs, preserving attention outputs for backward on inverse."""
+    rotate = fused_mla_rope_out_of_place if inverse else fused_mla_rope_inplace
+    return rotate(
+        t,
+        cos,
+        sin,
+        nope_dim,
+        emb_dim,
+        cu_seqlens_q,
+        cp_rank,
+        cp_size,
+        inverse=inverse,
+        remove_interleaving=True,
+        position_ids=position_ids,
+    )
 
 
 @overridable
@@ -64,11 +92,7 @@ def apply_thd_cp_local_rope_fused(
     squeezed_head = x.ndim == 2
     rope_input = x.squeeze(1) if squeezed_batch else x
     rope_input = rope_input.unsqueeze(1) if squeezed_head else rope_input
-    if inverse:
-        # The fused kernel is in-place, but sparse-attention backward needs its original output.
-        rope_input = rope_input.clone()
     output = apply_dsv4_rope(
-        fused_mla_rope_inplace,
         rope_input,
         cos,
         sin,
@@ -76,7 +100,6 @@ def apply_thd_cp_local_rope_fused(
         pos_dim,
         cu_seqlens_q=cu_seqlens_padded,
         inverse=inverse,
-        remove_interleaving=True,
         position_ids=_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0]),
     )
     if squeezed_batch:
