@@ -165,6 +165,14 @@ def _run_sparse_attention(
             )
         output = None
         if dsa_kernels.use_fused_dsa_kernels(config):
+            causal_bounds = None
+            if (
+                varlen_starts is not None
+                and varlen_ends is not None
+                and key_positions is None
+                and mask is None
+            ):
+                causal_bounds = (varlen_starts, varlen_ends)
             output = dsa_kernels.run_fused_absorbed_sparse_attention(
                 config,
                 query,
@@ -173,6 +181,7 @@ def _run_sparse_attention(
                 softmax_scale,
                 latent_v_channels,
                 topk_length=topk_length,
+                causal_bounds=causal_bounds,
             )
         # Fused backends may decline unsupported shapes or layouts by returning
         # None, so keep the absorbed PyTorch path as the authoritative fallback.
@@ -812,19 +821,24 @@ def fwd_fused_indexer_loss_naive(
     calculate_per_token_loss: bool = False,
     use_relu: bool = True,
     non_compressed_lse: torch.Tensor | None = None,
+    precomputed_topk_indices: torch.Tensor | None = None,
 ):
     """Naive implementation of forward pass for indexer loss."""
-    index_scores, topk_indices = fused_qk_topk_naive(
-        q,
-        k,
-        weights,
-        topk,
-        mask=mask,
-        varlen_starts=varlen_starts,
-        varlen_ends=varlen_ends,
-        key_positions=key_positions,
-        use_relu=use_relu,
-    )
+    if precomputed_topk_indices is None:
+        index_scores, topk_indices = fused_qk_topk_naive(
+            q,
+            k,
+            weights,
+            topk,
+            mask=mask,
+            varlen_starts=varlen_starts,
+            varlen_ends=varlen_ends,
+            key_positions=key_positions,
+            use_relu=use_relu,
+        )
+    else:
+        topk_indices = precomputed_topk_indices
+        index_scores = _compute_index_scores(q, weights, k, use_relu=use_relu)
 
     indexer_loss = compute_dsa_indexer_loss(
         index_scores,
@@ -1081,6 +1095,7 @@ _FUSED_DSA_INDEXER_LOSS_INPUT_NAMES = (
     "calculate_per_token_loss",
     "use_relu",
     "non_compressed_lse",
+    "precomputed_topk_indices",
 )
 
 
@@ -1108,6 +1123,7 @@ class FusedDSAIndexerLoss(torch.autograd.Function):
         calculate_per_token_loss: bool = False,
         use_relu: bool = True,
         non_compressed_lse: torch.Tensor | None = None,
+        precomputed_topk_indices: torch.Tensor | None = None,
     ):
         """
         Fused forward: index_scores never materialized in full.
@@ -1131,6 +1147,7 @@ class FusedDSAIndexerLoss(torch.autograd.Function):
             calculate_per_token_loss=calculate_per_token_loss,
             use_relu=use_relu,
             non_compressed_lse=non_compressed_lse,
+            precomputed_topk_indices=precomputed_topk_indices,
         )
 
         # Save for backward (recomputation strategy)
@@ -1194,6 +1211,7 @@ class FusedDSAIndexerLoss(torch.autograd.Function):
             "query": None,
             "key": None,
             "non_compressed_lse": None,
+            "precomputed_topk_indices": None,
         }
         gradients = tuple(grad_by_name.get(name) for name in _FUSED_DSA_INDEXER_LOSS_INPUT_NAMES)
         return gradients[: ctx.num_inputs]
@@ -2432,7 +2450,7 @@ class DSAttention(MegatronModule):
                     q = q[row_start:row_end].contiguous()
                     weights = weights[row_start:row_end].contiguous()
 
-        def compute_indexer_loss_with_reference_path():
+        def compute_indexer_loss_with_reference_path(precomputed_topk_indices=None):
             key_for_loss = key.detach()
             if absorbed_mla and key_for_loss.size(2) == 1 and query.size(2) > 1:
                 key_for_loss = key_for_loss.expand(-1, -1, query.size(2), -1)
@@ -2454,6 +2472,8 @@ class DSAttention(MegatronModule):
                 query_valid_rows,
                 self.config.calculate_per_token_loss,
                 self.config.dsa_indexer_scoring_relu,
+                None,
+                precomputed_topk_indices,
             )
 
         fused_output = None
@@ -2520,6 +2540,30 @@ class DSAttention(MegatronModule):
 
         indexer_loss = None
 
+        def try_fused_topk():
+            if fused_bounds is None:
+                return None
+            starts_i32, ends_i32 = fused_bounds
+            block_size = int(getattr(self, "fused_indexer_block_size", 8192))
+            return dsa_kernels.run_fused_qk_topk(
+                self.config,
+                q,
+                k,
+                weights,
+                self.index_topk,
+                starts_i32,
+                ends_i32,
+                block_size=max(1, block_size),
+                use_relu=self.config.dsa_indexer_scoring_relu,
+                use_local_indexer_varlen=use_local_indexer_varlen,
+                single_packed_thd_sequence=single_packed_thd_sequence,
+                local_packed_cp_rank=cp_rank,
+                local_packed_cp_query_start=local_packed_cp_query_start,
+                local_packed_cp_query_len=local_packed_cp_query_len,
+                packed_seq_params=packed_seq_params,
+                cp_size=cp_size,
+            )
+
         def slice_topk_to_local_sequence_parallel_rows():
             nonlocal topk_indices, topk_length
             if topk_indices is None or not sequence_parallel_query_is_local:
@@ -2576,7 +2620,14 @@ class DSAttention(MegatronModule):
                     topk_indices, topk_length, indexer_loss = fused_topk_with_loss
 
             if topk_indices is None or indexer_loss is None:
-                topk_indices, indexer_loss = compute_indexer_loss_with_reference_path()
+                selected_indices = None
+                if fused_bounds is not None and dsa_kernels.use_fused_topk_with_reference_loss(
+                    self.config, q
+                ):
+                    fused_topk = try_fused_topk()
+                    if fused_topk is not None:
+                        selected_indices, topk_length = fused_topk
+                topk_indices, indexer_loss = compute_indexer_loss_with_reference_path(selected_indices)
             # No TP-local top-k slicing here: the guard above forbids the indexer loss
             # under sequence-local TP query shards, so the top-k rows are already global.
 
@@ -2594,29 +2645,9 @@ class DSAttention(MegatronModule):
             # ===================================
             # Get top-k indices
             # ===================================
-            if fused_bounds is not None:
-                starts_i32, ends_i32 = fused_bounds
-                block_size = int(getattr(self, "fused_indexer_block_size", 8192))
-                fused_topk = dsa_kernels.run_fused_qk_topk(
-                    self.config,
-                    q,
-                    k,
-                    weights,
-                    self.index_topk,
-                    starts_i32,
-                    ends_i32,
-                    block_size=max(1, block_size),
-                    use_relu=self.config.dsa_indexer_scoring_relu,
-                    use_local_indexer_varlen=use_local_indexer_varlen,
-                    single_packed_thd_sequence=single_packed_thd_sequence,
-                    local_packed_cp_rank=cp_rank,
-                    local_packed_cp_query_start=local_packed_cp_query_start,
-                    local_packed_cp_query_len=local_packed_cp_query_len,
-                    packed_seq_params=packed_seq_params,
-                    cp_size=cp_size,
-                )
-                if fused_topk is not None:
-                    topk_indices, topk_length = fused_topk
+            fused_topk = try_fused_topk()
+            if fused_topk is not None:
+                topk_indices, topk_length = fused_topk
 
             if topk_indices is None:
                 with torch.no_grad():

@@ -384,6 +384,20 @@ class MultiLatentAttention(Attention):
             # DSA needs the original hidden states and normalized query latent in both paths.
             extra_kwargs["x"] = hidden_states
             extra_kwargs["qr"] = q_compressed
+            if (
+                self.training
+                and inference_context is None
+                and packed_seq_params is None
+                and value is not None
+            ):
+                from megatron.core.transformer.experimental_attention_variant import dsa_kernels
+
+                absorbed = dsa_kernels.prepare_absorbed_training_inputs(
+                    self, query, key, kv_compressed
+                )
+                if absorbed is not None:
+                    query, key, extra_kwargs["up_v_weight"] = absorbed
+                    value = None
             extra_kwargs["prev_topk_indices"] = getattr(
                 self.core_attention, "current_topk_indices", None
             )
