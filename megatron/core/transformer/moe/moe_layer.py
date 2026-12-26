@@ -316,6 +316,9 @@ class MoELayer(BaseMoELayer):
                 config=self.config,
                 pg_collection=pg_collection,
             )
+            # Hash lookup can map multiple slots to the same expert. The dense
+            # boolean mask then has fewer distinct rows than T * top_k.
+            self.token_dispatcher.is_hash_layer = getattr(self.router, "is_hash_layer", False)
         elif config.moe_token_dispatcher_type == "flex":
             self.token_dispatcher = MoEFlexTokenDispatcher(
                 self.num_local_experts,
@@ -459,6 +462,12 @@ class MoELayer(BaseMoELayer):
     ######## FlagScale End ########
 
     @overridable
+    def try_fused_routed_experts(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Return the combined routed output, or None to use the normal dispatcher."""
+        return None
+
     @maybe_skip_or_early_return_by_cudagraph("preprocess")
     def preprocess(
         self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
@@ -569,14 +578,6 @@ class MoELayer(BaseMoELayer):
 
         return output, mlp_bias
 
-    @overridable
-    def compute_experts(self, hidden_states: torch.Tensor, probs: torch.Tensor):
-        """Dispatch, compute routed experts and combine their outputs."""
-        dispatched_input, probs = self.dispatch(hidden_states, probs)
-        output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
-        assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
-        return self.combine(output), mlp_bias
-
     def combine(self, output: torch.Tensor):
         """Combines expert outputs via communication and adds shared expert output.
 
@@ -678,6 +679,17 @@ class MoELayer(BaseMoELayer):
                         )
                     probs, routing_map = self.route(hidden_states, padding_mask, input_ids)
                     ######## FlagScale End ########
+                    # Segmented execution needs the dispatcher intermediates for later stages.
+                    if intermediate_tensors is None and tuple(self.fwd_execution_map) == (
+                        "route",
+                        "expert_compute",
+                        "postprocess",
+                    ):
+                        routed = self.try_fused_routed_experts(hidden_states, probs, routing_map)
+                        if routed is not None:
+                            if shared_expert_output is not None:
+                                routed = routed + shared_expert_output
+                            return routed, None
                     hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
 
                     if intermediate_tensors is not None:
@@ -695,7 +707,12 @@ class MoELayer(BaseMoELayer):
                 if intermediate_tensors is not None:
                     hidden_states, probs = intermediate_tensors
 
-                output, mlp_bias = self.compute_experts(hidden_states, probs)
+                dispatched_input, probs = self.dispatch(hidden_states, probs)
+                output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
+                assert (
+                    mlp_bias is None
+                ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+                output = self.combine(output)
 
                 if intermediate_tensors is not None:
                     return output, mlp_bias
