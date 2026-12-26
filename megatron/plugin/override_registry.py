@@ -410,19 +410,8 @@ register(
 
 # Ascend expert-parallel communication/computation fusion.
 register(
-    target="megatron.core.transformer.moe.moe_layer.MoELayer.compute_experts",
-    impl="megatron.plugin.Ascend.transformer.moe.fused_experts.compute_experts",
-    vendor="npu",
-)
-register(
-    target="megatron.core.transformer.moe.token_dispatcher.MoEAlltoAllTokenDispatcher._gather_tokens_per_expert",
-    impl="megatron.plugin.Ascend.transformer.moe.fused_experts.gather_tokens_per_expert",
-    vendor="npu",
-)
-
-register(
-    target="megatron.core.transformer.moe.moe_layer.MoELayer.preprocess",
-    impl="megatron.plugin.Ascend.transformer.moe.fused_experts.preprocess",
+    target="megatron.core.transformer.moe.moe_layer.MoELayer.try_fused_routed_experts",
+    impl="megatron.plugin.Ascend.transformer.moe.fused_experts.try_fused_routed_experts",
     vendor="npu",
 )
 
