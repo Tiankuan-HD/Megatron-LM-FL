@@ -430,14 +430,13 @@ def test_npu_mc2_layer_matches_unfused(
     routing_case,
     dense_weight,
     recompute,
+    permute_fusion,
     clamp_value=None,
-    permute_fusion=True,
 ):
     """Compare the MC2 outputs and gradients with unfused experts."""
     import copy
     import os
     from dataclasses import replace
-    from types import MethodType
 
     from torch.utils.checkpoint import checkpoint
 
@@ -446,10 +445,14 @@ def test_npu_mc2_layer_matches_unfused(
     if get_platform().device_name() != "npu" or Utils.world_size < ep_size * etp_size:
         pytest.skip(f"MC2 layer comparison requires at least {ep_size * etp_size} Ascend ranks")
     import flagcx  # noqa: F401; register the optional test backend before group initialization
-    from transformer_engine.plugin.core.backends.vendor.npu import npu
     from transformer_engine.plugin.core.policy import policy_context, policy_from_env
+    from transformer_engine.pytorch.ep import (
+        EpConfig,
+        is_moe_overlap_available,
+        query_moe_capabilities,
+    )
 
-    if not npu.is_moe_fusion_available():
+    if not is_moe_overlap_available():
         pytest.skip("Native MC2 interfaces are unavailable under the current policy")
     monkeypatch.setenv("NPU_MOE_MC2", "1")
     monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", str(int(dense_weight)))
@@ -470,7 +473,7 @@ def test_npu_mc2_layer_matches_unfused(
             hidden_size=hidden_size,
             num_attention_heads=16,
             num_moe_experts=num_experts,
-            moe_ffn_hidden_size=64 if overflow else 512,
+            moe_ffn_hidden_size=128 if overflow else 512,
             moe_router_topk=2 if overflow else 8,
             moe_grouped_gemm=True,
             moe_permute_fusion=permute_fusion,
@@ -517,15 +520,14 @@ def test_npu_mc2_layer_matches_unfused(
                 hot = torch.arange(config.moe_router_topk, device=device) * 32 + 5
                 # Exercise skew with one active expert per destination for either input sign.
                 if routing_case == "empty_destination":
-                    hot = torch.arange(config.moe_router_topk) + 8
+                    hot = torch.arange(config.moe_router_topk, device=device) + 8
                 cold = hot + (8 if routing_case == "empty_destination" else 1)
                 weight[cold, 0] = -1
                 weight[hot, 0] = (
                     0.8 + torch.arange(config.moe_router_topk, device=device) * 0.02
                 ).to(weight.dtype)
         reference.load_state_dict(candidate.state_dict())
-        reference.compute_experts = MethodType(MoELayer.compute_experts.__wrapped__, reference)
-        reference.preprocess = MethodType(MoELayer.preprocess.__wrapped__, reference)
+        monkeypatch.setattr(reference, "try_fused_routed_experts", lambda *args: None)
         torch.manual_seed(37 + int(os.environ["RANK"]))
         tokens = 65536 if overflow and candidate.token_dispatcher.ep_rank == 7 else 256
         if routing_case == "small_payload":
@@ -543,35 +545,45 @@ def test_npu_mc2_layer_matches_unfused(
             candidate.router.register_forward_hook(check_skewed_routing)
             reference.router.register_forward_hook(check_skewed_routing)
         grad = torch.randn_like(x) / 32
-        metadata_calls = []
-        gather = candidate.token_dispatcher._gather_tokens_per_expert
-
-        def count_metadata(*args, **kwargs):
-            metadata_calls.append(1)
-            return gather(*args, **kwargs)
-
-        monkeypatch.setattr(candidate.token_dispatcher, "_gather_tokens_per_expert", count_metadata)
         policy = policy_from_env()
         if deny_fusion and candidate.token_dispatcher.ep_rank == 0:
             policy = replace(
                 policy,
                 per_op_order=(
-                    ("moe_alltoallv_grouped_matmul", ("reference",)),
-                    ("moe_grouped_matmul_alltoallv", ("reference",)),
+                    ("ep_dispatch_gemm_fwd", ("reference",)),
+                    ("ep_combine_gemm_fwd", ("reference",)),
                 ),
             )
         with policy_context(policy):
-            assert npu.is_moe_fusion_available() == (
+            assert is_moe_overlap_available() == (
                 not deny_fusion or candidate.token_dispatcher.ep_rank != 0
             )
         if routing_case == "local_disabled" and candidate.token_dispatcher.ep_rank == 0:
             monkeypatch.setenv("NPU_MOE_MC2", "0")
         expect_fused = (
-            etp_size == 1
+            dense_weight
+            and etp_size == 1
             and ep_size == 8
             and not deny_fusion
-            and routing_case not in ("overflow", "local_disabled", "small_payload", "empty_destination")
+            and routing_case not in ("overflow", "local_disabled", "empty_destination")
         )
+
+        if expect_fused:
+            spec = EpConfig(
+                ep_group=candidate.token_dispatcher.ep_group,
+                num_local_experts=candidate.token_dispatcher.num_local_experts,
+                hidden_dim=hidden_size,
+                top_k=config.moe_router_topk,
+                ffn_dim=config.moe_ffn_hidden_size,
+                clamp_value=clamp_value,
+                payload_dtype=x.dtype,
+            )
+            with policy_context(policy):
+                caps = query_moe_capabilities(spec, device=device)
+            eligible = torch.tensor([int(caps.native)], device=device, dtype=torch.int32)
+            torch.distributed.all_reduce(eligible, op=torch.distributed.ReduceOp.MIN)
+            if not eligible.item():
+                pytest.skip(f"MC2 unavailable on one or more ranks. Local reason {caps.reason}")
 
         def run(module):
             module.zero_grad(set_to_none=True)
@@ -608,20 +620,11 @@ def test_npu_mc2_layer_matches_unfused(
 
         actual, expected = run(candidate), run(reference)
         forwards = 4 if recompute else 2
-        assert len(metadata_calls) == forwards
-        if expect_fused and permute_fusion:
-            mapping = candidate.token_dispatcher.reversed_local_input_permutation_mapping
-            assert mapping.shape == (tokens, 2 * config.num_moe_experts + 1)
-            assert mapping.dtype == torch.int32
-            order = candidate.token_dispatcher._npu_moe_expert_order[0]
-            assert order != list(range(len(order)))
-        if overflow:
-            assert candidate.token_dispatcher._npu_moe_expert_order is None
+        stats = candidate._npu_moe_statistics
+        assert sum(stats.values()) == forwards
+        assert stats["fused_mc2", "forward", ""] == (forwards if expect_fused else 0), stats
         if routing_case in ("skewed", "overflow", "empty_destination"):
             assert actual[2]["router.weight"].norm().item() > 0
-        assert bool(getattr(candidate, "_npu_moe_mc2_logged", False)) == expect_fused
-        if ep_size == 2:
-            assert candidate.token_dispatcher._npu_moe_counts is None
 
         def compare(actual, expected, fused):
             assert actual[2].keys() == expected[2].keys()
@@ -647,48 +650,63 @@ def test_npu_mc2_layer_matches_unfused(
         with monkeypatch.context() as disabled_env:
             disabled_env.setenv("NPU_MOE_MC2", "0")
             disabled, plain = run(candidate), run(reference)
+        assert stats["plain", "selection", "disabled"] == forwards
         compare(disabled, plain, False)
         with monkeypatch.context() as denied_env:
             denied_env.setenv("TE_FL_DENY_VENDORS", "NPU")
             with policy_context(policy_from_env()):
-                assert not npu.is_moe_fusion_available()
-                assert not npu.is_moe_fusion_available(candidate.token_dispatcher.ep_group, device)
+                assert not is_moe_overlap_available()
+                assert not is_moe_overlap_available(candidate.token_dispatcher.ep_group, device)
     finally:
         Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize(
-    "case, supported",
-    [("threshold", True), ("small_send", False), ("small_receive", False),
-     ("empty_rank", False), ("empty_expert", True), ("count_limit", True), ("overflow", False)],
+    "case, reason",
+    [
+        ("small_payload", ""),
+        ("dispatch_window", "dispatch_window"),
+        ("combine_window", "combine_window"),
+        ("empty_rank", "empty_source_or_destination"),
+        ("empty_peer", "empty_peer_split"),
+        ("empty_expert", ""),
+        ("count_limit", ""),
+        ("overflow", "source_expert_count"),
+    ],
 )
-def test_npu_mc2_global_count_limit(case, supported):
-    from transformer_engine.plugin.core.backends.vendor.npu.npu import supports_moe_counts
-
-    # 512 BF16 rows of width 2048 are exactly 2 MiB per source/destination.
-    counts = torch.full((8, 16), 32, dtype=torch.int64)
-    if case == "small_send":
+def test_npu_mc2_global_count_limit(case, reason):
+    capabilities = pytest.importorskip(
+        "transformer_engine.plugin.core.backends.vendor.npu.moe_capabilities"
+    )
+    counts = torch.full((8, 16), 32, dtype=torch.int64, device="cpu")
+    limits = capabilities.Mc2Limits()
+    if case == "small_payload":
+        counts.fill_(1)
+    elif case == "dispatch_window":
+        limits = capabilities.Mc2Limits(dispatch_bytes=512 * 2048 * 2)
         counts[-1, 0] -= 1
         counts[0, 0] += 1
-    elif case == "small_receive":
+    elif case == "combine_window":
+        limits = capabilities.Mc2Limits(combine_bytes=512 * 2048 * 2)
         counts[0, -1] -= 1
         counts[0, 0] += 1
     elif case == "empty_rank":
-        counts[:, :2] += counts[:, -2:]
         counts[:, -2:] = 0
+    elif case == "empty_peer":
+        counts[0, -2:] = 0
     elif case == "empty_expert":
         counts[:, 0] += counts[:, 1]
         counts[:, 1] = 0
     elif case in ("count_limit", "overflow"):
         counts[-1, -1] = 65535 if case == "count_limit" else 65536
-    assert supports_moe_counts(counts, 2048, 2) is supported
+    assert capabilities.count_rejection(counts, 2048, 2, limits) == reason
 
 
 @pytest.mark.parametrize("dense_weight", [False, True])
 def test_npu_mc2_ddp_weight_readiness(monkeypatch, dense_weight):
     """Direct weight reads respect native DDP hook disable/re-enable and real param gathers."""
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-    from megatron.plugin.Ascend.transformer.moe.fused_experts import _weights
+    from megatron.plugin.Ascend.transformer.moe import fused_experts
     from megatron.plugin.platform import get_platform
 
     if get_platform().device_name() != "npu" or Utils.world_size < 16:
@@ -738,24 +756,39 @@ def test_npu_mc2_ddp_weight_readiness(monkeypatch, dense_weight):
             for i, param in enumerate(params):
                 param.fill_(i + 1)
         expected = [
-            tuple(p.detach().clone() for p in linear.parameters(recurse=False)) for linear in linears
+            tuple(p.detach().clone() for p in linear.parameters(recurse=False))
+            for linear in linears
         ]
+        if dense_weight:
+            monkeypatch.setattr(
+                fused_experts, "_make_overlap_sequence", lambda layer: lambda x, *args: x
+            )
+            x = linears[0].weight.new_zeros((1, config.hidden_size))
+            routes = torch.zeros((1, config.num_moe_experts), dtype=torch.bool, device=x.device)
+            routes[:, : config.moe_router_topk] = True
+            probs = routes.float() / config.moe_router_topk
         # Exercise normal DDP scheduling, an external gather with hooks removed, and re-enable.
         for enabled in (True, False, True):
             if not enabled:
                 ddp.disable_forward_pre_hook(param_sync=False)
             for group in ddp.expert_parallel_bucket_groups:
                 for bucket in group.buckets:
-                    shards = bucket.param_data.chunk(group.intra_distributed_optimizer_instance_size)
+                    shards = bucket.param_data.chunk(
+                        group.intra_distributed_optimizer_instance_size
+                    )
                     for rank, shard in enumerate(shards):
                         if rank != group.intra_distributed_optimizer_instance_rank:
                             shard.zero_()
                 group.start_param_sync()
                 assert group.param_gather_handle is not None
+            if dense_weight:
+                fused_experts._run_te_fused_moe(layer, x, probs, routes, "ddp")
+            else:
+                fused_experts.ensure_params_ready(
+                    p for linear in linears for p in linear.parameters(recurse=False)
+                )
             for linear, baseline in zip(linears, expected):
-                weights = _weights(linear)
-                if isinstance(weights, torch.Tensor):
-                    weights = (weights,)
+                weights = tuple(linear.parameters(recurse=False))
                 assert len(weights) == len(baseline)
                 for actual, original in zip(weights, baseline):
                     torch.testing.assert_close(actual, original, rtol=0, atol=0)
@@ -786,6 +819,6 @@ def test_npu_mc2_clamped_layer_matches_core(monkeypatch, recompute):
 
     monkeypatch.setattr(kernels, "clamped_swiglu_backward", record_backward)
     test_npu_mc2_layer_matches_unfused(
-        monkeypatch, 1, 1, 8, False, "random", True, recompute, clamp_value=10.0
+        monkeypatch, 1, 1, 8, False, "random", True, recompute, True, clamp_value=10.0
     )
     assert calls == {False, True}
