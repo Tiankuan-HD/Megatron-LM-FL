@@ -2060,6 +2060,54 @@ class TestDSAIndexerLossAutoScaler:
         DSAIndexerLossAutoScaler.main_loss_backward_scale = None
 
 
+def test_fused_dsa_indexer_loss_accepts_precomputed_topk():
+    """The fused Top-K path and reference loss must share one selected-index tensor."""
+    torch.manual_seed(17)
+    sequence, batch, index_heads, index_dim, attn_heads, attn_dim = 5, 1, 2, 4, 2, 4
+    q = torch.randn(sequence, batch, index_heads, index_dim, requires_grad=True)
+    weights = torch.randn(sequence, batch, index_heads, requires_grad=True)
+    k = torch.randn(sequence, batch, index_dim, requires_grad=True)
+    query = torch.randn(sequence, batch, attn_heads, attn_dim)
+    key = torch.randn(sequence, batch, attn_heads, attn_dim)
+    mask = torch.triu(torch.full((sequence, sequence), float("-inf")), diagonal=1)
+    pg_collection = SimpleNamespace(tp=SimpleNamespace(size=lambda: 1))
+
+    expected_indices, expected_loss = FusedDSAIndexerLoss.apply(
+        q, weights, k, query, key, 0.5, 3, 0.1, mask, True, pg_collection
+    )
+    expected_grads = torch.autograd.grad(expected_loss, (q, weights, k))
+
+    actual_q = q.detach().clone().requires_grad_(True)
+    actual_weights = weights.detach().clone().requires_grad_(True)
+    actual_k = k.detach().clone().requires_grad_(True)
+    actual_loss = FusedDSAIndexerLoss.apply(
+        actual_q,
+        actual_weights,
+        actual_k,
+        query,
+        key,
+        0.5,
+        3,
+        0.1,
+        mask,
+        True,
+        pg_collection,
+        None,
+        None,
+        None,
+        None,
+        False,
+        True,
+        None,
+        expected_indices,
+    )[1]
+    actual_grads = torch.autograd.grad(actual_loss, (actual_q, actual_weights, actual_k))
+
+    torch.testing.assert_close(actual_loss, expected_loss)
+    for actual, expected in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(actual, expected)
+
+
 class TestFusedDSAIndexerLossGradient:
     """Test that FusedDSAIndexerLoss manual backward matches autograd backward."""
 

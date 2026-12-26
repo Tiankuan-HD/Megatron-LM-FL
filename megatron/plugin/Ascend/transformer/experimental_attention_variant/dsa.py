@@ -5,6 +5,13 @@
 import torch
 
 
+def get_plugin_dsa_backend(backend):
+    """Resolve only the Ascend provider."""
+    if backend == "npu":
+        return "megatron.plugin.Ascend.transformer.experimental_attention_variant.dsa_kernels"
+    return None
+
+
 def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     """Rotate the last dimension, using the Ascend provider."""
     if x.device.type != "npu":
