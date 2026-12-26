@@ -12,9 +12,10 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import (
     fused_mla_rope_out_of_place,
 )
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
-from megatron.plugin.decorators import overridable
+from megatron.plugin.decorators import overridable  # FlagScale Modify
 
-from . import packed_layout, packed_sparse_attention
+from . import packed_layout
+from .packed_sparse_attention import indexer_topk
 
 
 @overridable
@@ -46,16 +47,6 @@ def apply_dsv4_rope(
         remove_interleaving=True,
         position_ids=position_ids,
     )
-
-
-@overridable
-def get_packed_csa_backend(device):
-    """Select packed operators and their gradient-ownership contract.
-
-    gathered_for_loss and defer_reduce_scatter_wait must agree on whether
-    loss backward or gather autograd returns gradients to local producers.
-    """
-    return packed_sparse_attention
 
 
 def _thd_cp_position_ids(
@@ -308,7 +299,6 @@ def compute_cp_indexer_topk(
     topk_width: int,
     indexer_softmax_scale: float,
     max_seqlen_q: int,
-    backend=None,
 ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """Return local top-k and its local-Q/full-K packed layout."""
     topk_width = int(topk_width)
@@ -334,9 +324,7 @@ def compute_cp_indexer_topk(
         )
         return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
 
-    if backend is None:
-        backend = get_packed_csa_backend(q_indexer_local.device)
-    topk, _ = backend.indexer_topk(
+    topk, _ = indexer_topk(
         q_indexer_local,
         k_indexer_seq_major,
         weights_indexer_local,
@@ -352,19 +340,21 @@ def compute_cp_indexer_topk(
     return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
 
 
-def validate_packed_inputs(packed_seq_params, config, cp_group, *, device=None):
-    """Validate the static packed contract and return its execution backend.
+@overridable  # FlagScale Modify
+def _validate_packed_backend(config, device, attention):
+    """Check only backend requirements, before any CP boundary exchange."""
+    if config.dsa_kernel_backend != "cudnn":
+        raise ValueError("Packed DSv4 attention requires dsa_kernel_backend='cudnn'.")
+
+
+def validate_packed_inputs(packed_seq_params, config, cp_group, *, device=None, attention=None):
+    """Validate the static packed contract without modifying any process group.
 
     main represents a runtime CP1 microbatch with cp_group=None. Dynamic CP
     transitions are a separate integration; reject them instead of accidentally
     using a stale build-time group during forward or recompute.
     """
-    cu = packed_seq_params.cu_seqlens_q
-    if device is None and cu is not None:
-        device = cu.device
-    backend = get_packed_csa_backend(device)
-    if backend is packed_sparse_attention and config.dsa_kernel_backend != "cudnn":
-        raise ValueError("Packed DSv4 attention requires dsa_kernel_backend='cudnn'.")
+    _validate_packed_backend(config, device, attention)  # FlagScale Modify
     if config.deterministic_mode:
         raise NotImplementedError(
             "Packed DSv4 attention does not yet support deterministic_mode; "
@@ -417,4 +407,3 @@ def validate_packed_inputs(packed_seq_params, config, cp_group, *, device=None):
             (physical_q == physical_kv).all(),
             "Packed CSA requires matching physical Q/KV document boundaries.",
         )
-    return backend

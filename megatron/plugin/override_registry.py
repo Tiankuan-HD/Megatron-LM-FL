@@ -388,8 +388,14 @@ register(
 
 
 register(
-    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils.get_packed_csa_backend",
-    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.get_packed_csa_backend",
+    target="megatron.core.transformer.experimental_attention_variant.csa_utils.cp_utils._validate_packed_backend",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.validate_packed_backend",
+    vendor="npu",
+)
+
+register(
+    target="megatron.core.transformer.experimental_attention_variant.csa.CompressedSparseAttention._forward_packed",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.forward_packed",
     vendor="npu",
 )
 
