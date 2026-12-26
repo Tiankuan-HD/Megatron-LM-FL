@@ -290,12 +290,13 @@ class DSv4HybridAttention(Attention):
         cp_size = cp_group.size()
         packed_seq = packed_seq_params is not None
         if packed_seq:
-            backend = cp_utils.validate_packed_inputs(
-                packed_seq_params, self.config, cp_group, device=hidden_states.device
+            cp_utils.validate_packed_inputs(
+                packed_seq_params,
+                self.config,
+                cp_group,
+                device=hidden_states.device,
+                attention=self.core_attention,
             )
-            validate_backend = getattr(backend, "validate_backend", None)
-            if validate_backend is not None:
-                validate_backend(self.core_attention, hidden_states.device)
             if hidden_states.shape[1] != 1:
                 raise ValueError("Packed DSv4 hidden states require a singleton batch dimension.")
         elif cp_size > 1:

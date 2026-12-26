@@ -1,198 +1,286 @@
 # Copyright (c) 2026, FlagOS Contributors. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 
-"""Ascend operator bindings for DeepSeek V4 packed attention."""
+"""DeepSeek V4 packed CSA on Ascend, with deferred CP gradient reductions."""
+
+from contextlib import contextmanager
+from functools import partial
 
 import torch
 
-from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-    cp_utils,
-    packed_layout,
+from megatron.core.tensor_parallel.mappings import (
+    async_gather_from_sequence_parallel_region,
+    async_reduce_scatter_along_first_dim,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.csa_utils.packed_sparse_attention import (
+    defer_reduce_scatter_wait,
+)
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossAutoScaler,
+    DSAIndexerLossLoggingHelper,
+    rotate_activation,
+)
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 
-def get_packed_csa_backend(device):
+@contextmanager
+def _profile(name):
+    nvtx_range_push(name)
+    try:
+        yield
+    finally:
+        nvtx_range_pop(name)
+
+
+class _GatheredKeys(torch.autograd.Function):
+    """Launch both rank-major reductions before either compressor consumes its gradient."""
+
+    @staticmethod
+    def forward(ctx, local_kv, local_k, gathered_kv, gathered_k, kv_state, k_state, cp):
+        ctx.kv_state, ctx.k_state, ctx.cp = kv_state, k_state, cp
+        return gathered_kv, gathered_k
+
+    @staticmethod
+    def backward(ctx, grad_kv, grad_k):
+        with _profile("dsv4_cp_attention_kv_reduce_scatter_launch"):
+            kv = async_reduce_scatter_along_first_dim(grad_kv, group=ctx.cp)
+        with _profile("dsv4_cp_indexer_k_reduce_scatter_launch"):
+            k = async_reduce_scatter_along_first_dim(grad_k, group=ctx.cp)
+        ctx.kv_state.handle, ctx.k_state.handle = kv, k
+        return kv.tensor, k.tensor, None, None, None, None, None
+
+
+def validate_packed_backend(config, device, attention):
+    """Validate explicit native requests before the hybrid layer exchanges CP boundaries."""
     if device is None or device.type != "npu":
-        return cp_utils.get_packed_csa_backend.__wrapped__(device)
-    from megatron.plugin.Ascend.transformer.experimental_attention_variant import csa
+        return cp_utils._validate_packed_backend.__wrapped__(config, device, attention)
 
-    return csa
+    from . import packed_sparse_attention as kernels
 
-
-def _manager():
-    from transformer_engine.plugin.core.manager import get_default_manager
-
-    return get_default_manager()
-
-
-def validate_backend(attention, device):
-    from transformer_engine.plugin.core.backends.vendor.npu import npu
-
-    config = attention.config
+    if not kernels.native_enabled():
+        return
+    if attention is None:
+        raise ValueError("Native packed CSA validation requires the active attention layer.")
     has_indexer = attention.indexer is not None
-    training = attention.training and torch.is_grad_enabled()
-    use_loss = has_indexer and training and (config.dsa_indexer_loss_coeff or 0) > 0
-    npu.validate_packed_csa_backend(
-        device, has_indexer=has_indexer, use_loss=use_loss,
+    needs_grad = torch.is_grad_enabled()
+    use_loss = (
+        has_indexer
+        and attention.training
+        and needs_grad
+        and (config.dsa_indexer_loss_coeff or 0) > 0
+    )
+    kernels.validate_native_ops(
+        device,
+        has_indexer=has_indexer,
+        use_loss=use_loss,
         sparse_loss=use_loss and config.dsa_indexer_use_sparse_loss,
-        needs_grad=torch.is_grad_enabled(), fused_rope=config.apply_rope_fusion,
+        needs_grad=needs_grad,
     )
 
 
-def build_document_layout(
-    cu, real, global_start, halo, window, ratio, cu_compressed, mapping, topk, indices,
-    for_indexer_loss,
-):
-    """Project official packed indices into this rank's query, raw KV and compressed spans."""
-    from transformer_engine.plugin.core.backends.vendor.npu import npu
-
-    if not npu.native_packed_csa_enabled():
-        return None
-    rows = indices.size(0)
-    real_lengths = (cu if real is None else real).diff()
-    q_start = (cu[:-1] - global_start).clamp(0, rows)
-    q_end = (cu[:-1] + real_lengths - global_start).clamp(0, rows)
-    window_col = topk.size(1) if for_indexer_loss else 0
-    raw_start = indices[q_start.clamp_max(rows - 1).long(), window_col]
-    raw_end = q_end + halo
-    if cu_compressed is None:
-        cmp_start = cmp_end = residual = torch.zeros_like(q_start)
+def _project_indexer(indexer, x, qr, cu, start, max_len, config):
+    q, weights = indexer.project_packed_queries(x.detach(), qr.detach())
+    pos = indexer.qk_pos_emb_head_dim
+    nope = indexer.index_head_dim - pos
+    if config.apply_rope_fusion:
+        cos, sin = indexer.rotary_pos_emb.get_cached_cos_sin(
+            max_len, dtype=q.dtype, packed_seq=True, mscale=1.0
+        )
+        q = cp_utils.apply_thd_cp_local_rope_fused(q, cos, sin, nope, pos, cu, start)
     else:
-        cmp_start = cu_compressed[:-1]
-        prefix = (global_start + q_end - cu[:-1]).clamp_min(0)
-        cmp_end = cmp_start + prefix // ratio
-        residual = prefix % ratio
-    segments = torch.stack(
-        (q_start, q_end, raw_start, raw_end, cmp_start, cmp_end, residual), dim=1
+        rope = indexer.rotary_pos_emb(max_len, packed_seq=True)
+        freqs = rope[0] if isinstance(rope, tuple) else rope
+        q = cp_utils.apply_thd_cp_local_rope_unfused(q, freqs, nope, pos, cu, start, config)
+    return rotate_activation(q), weights
+
+
+def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params):
+    """Execute THD attention. Keep both CP gathers live for backward, including empty shards."""
+    if query.device.type != "npu":
+        from megatron.core.transformer.experimental_attention_variant.csa import (
+            CompressedSparseAttention,
+        )
+
+        return CompressedSparseAttention._forward_packed.__wrapped__(
+            self, query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params
+        )
+
+    from . import packed_sparse_attention as kernels
+    from .layout import get_packed_layout, prepare_attention_indices, select_indexer_topk
+
+    if query.size(0) != key.size(0):
+        raise RuntimeError("DSv4 THD CP path currently supports self-attention only.")
+    if boundary_hidden is None or boundary_kv is None:
+        raise RuntimeError("Packed CSA requires hidden and KV boundary tensors.")
+
+    cp = self.pg_collection.cp
+    rows, cp_size = query.size(0), cp.size()
+    start, halo = cp.rank() * rows, boundary_hidden.size(0)
+    ratio, window = self.compress_ratio, self.window_size
+    params = packed_seq_params
+    max_len = int(params.max_seqlen_q)
+    real, padded = params.cu_seqlens_q, params.cu_seqlens_q_padded
+    cu = real if padded is None else padded
+    unpadded = real if cu.data_ptr() != real.data_ptr() else None
+    layout = get_packed_layout(params, start, rows, cp_size, halo, window, ratio)
+    local = key.squeeze(-2).squeeze(1)
+    left = boundary_kv.squeeze(-2).squeeze(1)
+    compressed_kv = local.new_empty((0, local.size(-1)))
+    compressed = mapping = topk = None
+    indexer = self.indexer
+    training = self.training and torch.is_grad_enabled()
+    coeff = self.config.dsa_indexer_loss_coeff or 0.0
+    sparse = self.config.dsa_indexer_use_sparse_loss
+
+    if self.compressor is not None and ratio > 1:
+        if layout is None or layout.versions is None:
+            inputs = cp_utils.prepare_cp_compressor_input(
+                x, boundary_hidden, cu, start, cp_size, ratio
+            )
+        else:
+            inputs = layout.compressor.gather(x, boundary_hidden)
+        compact, groups, positions, compressed, mapping = inputs
+        meta = dict(
+            max_seqlen_q=max_len, compressed_group_ids=groups, compressed_position_ids=positions
+        )
+        overlap = (
+            cp_size > 1
+            and layout is not None
+            and indexer is not None
+            and training
+            and sparse
+            and coeff > 0
+        )
+        # Every rank launches K before KV. The two projections below overlap the
+        # gathers and must not consume the output buffers until wait() returns.
+        if indexer is not None:
+            if x.size(1) != 1:
+                raise RuntimeError("DSv4 THD CP indexer expects bsz=1.")
+            with _profile("dsv4_cp_indexer_k_compressor"):
+                k_local = indexer.compressor.forward_packed(compact.detach(), cu, **meta)
+            with _profile("dsv4_cp_indexer_k_all_gather_launch"):
+                k_local = k_local.squeeze(1)
+                if overlap:
+                    k_edge, k_state = defer_reduce_scatter_wait(
+                        k_local, "dsv4_cp_indexer_k_reduce_scatter_wait"
+                    )
+                    k_local = k_local.detach()
+                k_handle = async_gather_from_sequence_parallel_region(k_local, group=cp)
+
+        with _profile("dsv4_cp_attention_kv_compressor"):
+            kv_local = self.compressor.forward_packed(compact, cu, **meta)
+        with _profile("dsv4_cp_attention_kv_all_gather_launch"):
+            kv_local = kv_local.squeeze(1)
+            if overlap:
+                kv_edge, kv_state = defer_reduce_scatter_wait(
+                    kv_local, "dsv4_cp_attention_kv_reduce_scatter_wait"
+                )
+                kv_local = kv_local.detach()
+            kv_handle = async_gather_from_sequence_parallel_region(kv_local, group=cp)
+
+        if indexer is not None:
+            with _profile("dsv4_cp_indexer_q_weights"):
+                iq, weights = _project_indexer(indexer, x, qr, cu, start, max_len, self.config)
+            with _profile("dsv4_cp_indexer_k_all_gather_wait"):
+                ik = k_handle.wait()
+            with _profile("dsv4_cp_indexer_topk"):
+                # Only dense KL differentiates through the sequence-major view.
+                # The sparse objective consumes the original rank-major gather.
+                dense_grad = training and coeff > 0 and not sparse
+                order = mapping.clamp_min(0)
+                seq_k = torch.index_select(ik if dense_grad else ik.detach(), 0, order)
+                topk, ranges, scores = select_indexer_topk(
+                    indexer,
+                    iq,
+                    seq_k,
+                    weights,
+                    layout,
+                    cu,
+                    compressed,
+                    start,
+                    ratio,
+                    max_len,
+                    return_scores=training and coeff > 0 and sparse and layout is not None,
+                )
+        with _profile("dsv4_cp_attention_kv_all_gather_wait"):
+            compressed_kv = kv_handle.wait()
+        if overlap:
+            compressed_kv, ik = _GatheredKeys.apply(
+                kv_edge, k_edge, compressed_kv, ik, kv_state, k_state, cp
+            )
+    elif indexer is not None:
+        raise ValueError("Packed CSA with an indexer requires an active compressor.")
+
+    kv = torch.cat((left, local, compressed_kv), dim=0)
+    with_loss = training and topk is not None and coeff > 0
+    width = topk.size(-1) if topk is not None else (max_len // ratio if ratio > 1 else 0)
+    indices, options = prepare_attention_indices(
+        layout,
+        cu,
+        start,
+        rows,
+        halo,
+        window,
+        ratio,
+        width,
+        compressed_topk=topk,
+        cu_seqlens_compressed=compressed,
+        seq_to_rank_row=mapping,
+        for_indexer_loss=with_loss,
+        compressed_rows=compressed_kv.size(0),
+        cu_seqlens_unpadded=unpadded,
+        sparse_indexer_loss=sparse,
     )
-    if topk is not None:
-        column = 0 if for_indexer_loss else window
-        topk = topk.masked_fill(indices[:, column : column + topk.size(1)] < 0, -1)
-    return segments, halo + rows, window, ratio, mapping, topk
+    ids, _, loss_keys, padding = indices
+    sink = self.attn_sink.float()
+    if with_loss:
+        teacher = None
+        if not sparse:
+            ik = seq_k
+            teacher = torch.index_select(compressed_kv.detach(), 0, order)
+            loss_keys = (ranges.starts, ranges.lengths, max_len // ratio)
+        divisor = 1
+        if not self.config.calculate_per_token_loss:
+            divisor = rows * cp_size if unpadded is None else unpadded[-1].clamp_min(1)
+        record_loss = partial(
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker,
+            layer_number=self.layer_number,
+            num_layers=self.config.num_layers + (self.config.mtp_num_layers or 0),
+            reduce_group=cp,
+        )
 
+        def backward_loss(loss):
+            record_loss(loss * coeff / divisor)
+            scale = DSAIndexerLossAutoScaler.main_loss_backward_scale
+            return (scale.to(loss.device) if scale is not None else 1.0) / divisor * coeff
 
-def topk_alignment():
-    return 1
-
-
-def defer_reduce_scatter_wait(tensor, range_name):
-    """Gather autograd owns dK/dKV reduce-scatter for the Ascend loss path.
-
-    Together with gathered_for_loss, this leaves a single gradient route to
-    each local producer. TE backward does not consume deferred local edges.
-    """
-    return None, None
-
-
-def gathered_for_loss(tensor):
-    # TE autograd reaches the local producer through the original CP gather.
-    return tensor
-
-
-def _key_ranges(cu_q, cu_k, offsets, rows, ratio):
-    lengths = packed_layout.build_seq_lens(cu_q, cu_k, rows, ratio, offsets)
-    documents = torch.bucketize(
-        torch.arange(rows, device=cu_q.device, dtype=cu_q.dtype), cu_q[1:], right=True
-    )
-    return cu_k[documents], lengths
-
-
-def indexer_topk(
-    q,
-    k,
-    weights,
-    topk,
-    ratio=4,
-    indexer_softmax_scale=1.0,
-    *,
-    cu_seqlens_q,
-    cu_seqlens_kv,
-    max_seqlen_q,
-    max_seqlen_kv,
-    q_causal_offsets=None,
-):
-    starts, lengths = _key_ranges(cu_seqlens_q, cu_seqlens_kv, q_causal_offsets, q.size(0), ratio)
-    indices = _manager().call(
-        "packed_csa_indexer_topk",
-        q,
-        k,
-        weights,
-        starts,
-        lengths,
-        max_seqlen_kv,
-        topk,
-        indexer_softmax_scale,
-        document_layout=(cu_seqlens_q, cu_seqlens_kv, q_causal_offsets, ratio),
-    )
-    return indices, (indices >= 0).sum(-1, dtype=torch.int32)
-
-
-def csa_sparse_attn(
-    query,
-    kv,
-    attn_sink,
-    topk_idxs,
-    softmax_scale,
-    topk_length=None,
-    kv_reconstruction_parts=None,
-    q_padding_mask=None,
-    document_layout=None,
-):
-    return _manager().call(
-        "packed_csa_attention", query, kv, attn_sink, topk_idxs, softmax_scale,
-        document_layout=document_layout,
-    )
-
-
-def attention_with_loss(
-    query,
-    kv_full,
-    attn_sink,
-    topk_idxs,
-    q_indexer,
-    k_indexer,
-    weights,
-    indexer_topk_idxs,
-    compressed_kv,
-    softmax_scale,
-    indexer_softmax_scale,
-    loss_coeff,
-    loss_divisor,
-    sparse_loss,
-    ratio,
-    max_seqlen_q,
-    indexer_layout,
-    q_padding_mask,
-    local_k_indexer,
-    local_compressed_kv,
-    cp_group,
-    compressed_kv_start,
-    indexer_rank_map,
-    indexer_k_reduce_scatter_state,
-    compressed_kv_reduce_scatter_state,
-    logical_window_width,
-    kv_reconstruction_parts,
-    document_layout=None,
-):
-    """Use gather autograd instead of the default backend's deferred RS inputs."""
-    keys = indexer_topk_idxs
-    if not sparse_loss:
-        starts, lengths = _key_ranges(*indexer_layout, query.size(0), ratio)
-        keys = (starts, lengths, max_seqlen_q // ratio)
-    output, loss = _manager().call(
-        "packed_csa_attention_with_loss",
-        query,
-        kv_full,
-        attn_sink,
-        topk_idxs,
-        softmax_scale,
-        q_indexer,
-        k_indexer,
-        weights,
-        compressed_kv,
-        keys,
-        logical_window_width,
-        indexer_softmax_scale,
-        q_padding_mask,
-        document_layout=document_layout if sparse_loss else None,
-    )
-    return output, loss * loss_coeff / loss_divisor
+        output, loss = kernels.sparse_attention_with_loss(
+            query,
+            kv,
+            sink,
+            ids,
+            self.softmax_scale,
+            iq,
+            ik,
+            weights,
+            teacher,
+            loss_keys,
+            window,
+            indexer.softmax_scale,
+            padding,
+            topk_scores=scores,
+            backward_loss=backward_loss,
+            **options,
+        )
+        if loss is not None:
+            loss = loss * coeff / divisor
+            record_loss(loss)
+            output = DSAIndexerLossAutoScaler.apply(output, loss)
+    else:
+        output = kernels.csa_sparse_attn(query, kv, sink, ids, self.softmax_scale, **options)
+        if training and indexer is not None:
+            # Keep a zero-gradient edge to the indexer K collective even on empty packs.
+            zero = kernels.zero_indexer_loss(iq, ik, weights)
+            output = DSAIndexerLossAutoScaler.apply(output, zero)
+    return output.unsqueeze(1)
