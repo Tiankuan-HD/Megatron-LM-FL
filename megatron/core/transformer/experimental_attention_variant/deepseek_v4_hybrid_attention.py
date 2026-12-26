@@ -30,13 +30,9 @@ from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import get_pg_size, is_te_min_version
 
 try:
-    from megatron.core.fusions.fused_mla_yarn_rope_apply import (
-        fused_mla_rope_inplace,
-        fused_mla_rope_out_of_place,
-    )
+    from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 except Exception:
     fused_mla_rope_inplace = None
-    fused_mla_rope_out_of_place = None
 
 
 if HAVE_TE:
@@ -435,7 +431,6 @@ class DSv4HybridAttention(Attention):
                 # inverse RoPE to its view in-place corrupts the retained O used by
                 # the softmax backward, so this call needs private storage.
                 core_attn_out = cp_utils.apply_dsv4_rope(
-                    fused_mla_rope_out_of_place,
                     core_attn_out,
                     rotary_pos_cos,
                     rotary_pos_sin,
@@ -445,7 +440,6 @@ class DSv4HybridAttention(Attention):
                     self.pg_collection.cp.rank(),
                     self.pg_collection.cp.size(),
                     inverse=True,
-                    remove_interleaving=True,
                 )
                 if packed_seq:
                     core_attn_out = core_attn_out.unsqueeze(1)
@@ -789,7 +783,6 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 else:
                     cp_rank = cp_group.rank()
                     query = cp_utils.apply_dsv4_rope(
-                        fused_mla_rope_inplace,
                         q,
                         rotary_pos_cos,
                         rotary_pos_sin,
@@ -798,11 +791,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         cu_seqlens_q,
                         cp_rank,
                         cp_size,
-                        remove_interleaving=True,
                     )
                     kv = kv.unsqueeze(-2)
                     kv = cp_utils.apply_dsv4_rope(
-                        fused_mla_rope_inplace,
                         kv,
                         rotary_pos_cos,
                         rotary_pos_sin,
@@ -811,7 +802,6 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         cu_seqlens_q,
                         cp_rank,
                         cp_size,
-                        remove_interleaving=True,
                     )
                 key = kv
                 value = kv

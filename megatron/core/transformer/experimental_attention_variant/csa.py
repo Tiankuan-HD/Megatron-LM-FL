@@ -184,7 +184,6 @@ def _apply_rope(
         x = x.unsqueeze(-2)
     if config.apply_rope_fusion:
         out = cp_utils.apply_dsv4_rope(
-            fused_mla_rope_inplace,
             x,
             rotary_pos_cos,
             rotary_pos_sin,
@@ -193,7 +192,6 @@ def _apply_rope(
             None,
             cp_group.rank(),
             cp_group.size(),
-            remove_interleaving=True,
         )
     else:
         x_nope, x_pe = torch.split(x, [nope_dim, pos_dim], dim=-1)
@@ -661,14 +659,12 @@ class Compressor(MegatronModule):
                 max_seqlen_q, dtype=compressed.dtype, packed_seq=True, mscale=1.0
             )
             compressed = cp_utils.apply_dsv4_rope(
-                fused_mla_rope_inplace,
                 compressed,
                 cos,
                 sin,
                 self.head_dim - self.qk_pos_emb_head_dim,
                 self.qk_pos_emb_head_dim,
                 cu_seqlens_q=cu_seqlens,
-                remove_interleaving=True,
                 position_ids=compressed_position_ids,
             )
         else:
