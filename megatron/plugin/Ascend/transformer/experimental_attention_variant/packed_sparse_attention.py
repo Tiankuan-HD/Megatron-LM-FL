@@ -5,7 +5,7 @@
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache, cached_property
 from importlib.util import find_spec
 
@@ -13,22 +13,46 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
+from megatron.plugin.platform import get_platform
+
 
 @dataclass(frozen=True)
 class DocumentSpans:
     """Keep the host copy on the pack, never on the global kernel cache."""
 
     tensor: torch.Tensor
+    extra: tuple = ()
+    descriptors: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     @cached_property
-    def rows(self):
-        """Copy once, and only for an eligible native attention call."""
-        return self.tensor.tolist()
+    def _host(self):
+        """Copy the optional compressor metadata with the first native attention call."""
+        if not self.extra:
+            return self.tensor.tolist(), None
+        width = self.tensor.size(1)
+        records = torch.cat((self.tensor, torch.stack(self.extra, dim=1)), dim=1).tolist()
+        return [row[:width] for row in records], [row[width:] for row in records]
+
+    @property
+    def rows(self) -> list:
+        """Return the original attention rows without any extra columns."""
+        return self._host[0]
+
+    @property
+    def cached_extra(self) -> list | None:
+        """Never trigger an additional device synchronization for optional paths."""
+        return vars(self).get("_host", (None, None))[1]
 
 
 def native_enabled() -> bool:
     """Read the packed CSA switch shared by the indexer, attention and KL kernels."""
     return os.getenv("NVTE_NPU_NATIVE_PACKED_CSA") == "1"
+
+
+def is_stream_capturing() -> bool:
+    """Query graph capture through the selected NPU platform."""
+    platform = get_platform()
+    return platform.platform_name() == "npu" and platform.is_current_stream_capturing()
 
 
 @cache
@@ -39,7 +63,7 @@ def _require_cann_ops():
 
 @cache
 def _needs_mla_grad_metadata(device):
-    return "Ascend950" in torch.npu.get_device_name(device)
+    return "Ascend950" in get_platform().get_device_properties(device).name
 
 
 @cache
@@ -296,13 +320,14 @@ def _swap_query_tails(group, peer, *tensors):
 def _native_packed_csa_indexer(q, k, weights, topk, scale, layout, return_scores, cp_group):
     ratio = layout.ratio
     if (
-        torch.npu.is_current_stream_capturing()
+        is_stream_capturing()
         or not 1 <= ratio <= 128
         or q.dtype not in (torch.bfloat16, torch.float16)
         or q.shape[-1] != 128
         or q.shape[1] > 64
         or weights.dtype not in (q.dtype, torch.float32)
         or k.dtype != q.dtype
+        or k.device != q.device
         or not (1 <= topk <= 2048 or topk in (3072, 4096, 5120, 6144, 7168, 8192))
     ):
         return None
@@ -310,7 +335,7 @@ def _native_packed_csa_indexer(q, k, weights, topk, scale, layout, return_scores
     if layout.exchange is not None:
         peer, spans = layout.exchange
         q, scaled = _swap_query_tails(cp_group, peer, q, scaled)
-        ids, scores = _batched_packed_indexer(q, k, scaled, topk, ratio, spans, return_scores)
+        ids, scores = _batched_packed_indexer(q, k, scaled, topk, layout, spans, return_scores)
         if return_scores:
             if scores is None:
                 scores = q.new_zeros(ids.shape, dtype=torch.float32)
@@ -324,7 +349,7 @@ def _native_packed_csa_indexer(q, k, weights, topk, scale, layout, return_scores
         if qe > qs and ke > ks
     ):
         return None
-    return _batched_packed_indexer(q, k, scaled, topk, ratio, spans, return_scores)
+    return _batched_packed_indexer(q, k, scaled, topk, layout, spans, return_scores)
 
 
 def _row_selection(spans, device):
@@ -336,8 +361,44 @@ def _row_selection(spans, device):
     return torch.tensor(indices, dtype=torch.long, device=device)
 
 
-def _batched_packed_indexer(q, k, weights, topk, ratio, spans, return_scores):
+def _packed_int32(layout, device, spans, residuals=None):
+    """Cache only on this pack, with distinct storage per native argument."""
+    descriptors = getattr(layout, "descriptors", None)
+    cacheable = (
+        descriptors is not None
+        and device.type == "npu"
+        and get_platform().platform_name() == "npu"
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not is_stream_capturing()
+    )
+    if cacheable:
+        # Each pack has only the raw and compressed variants. Replace stale
+        # entries instead of retaining tensors from other streams or batches.
+        key = (len(spans), residuals is not None)
+        signature = (
+            device,
+            get_platform().current_stream(device),
+            tuple(tuple(parts) for parts in spans),
+            tuple(residuals) if residuals is not None else None,
+        )
+        hit = descriptors.get(key)
+        if hit is not None and hit[0] == signature:
+            _, tensors, versions = hit
+            if all(t._version == v for t, v in zip(tensors, versions)):
+                return tensors
+
+    tensors = tuple(_prefix(parts, device) for parts in spans)
+    if residuals is not None:
+        tensors += (torch.tensor(residuals, dtype=torch.int32, device=device),)
+    if cacheable:
+        descriptors[key] = signature, tensors, tuple(t._version for t in tensors)
+    return tensors
+
+
+def _batched_packed_indexer(q, k, weights, topk, layout, spans, return_scores):
     """Run right-aligned compressed causal top-k on all active documents in this CP shard."""
+    ratio = layout.ratio
     q_spans, k_spans, residuals = [], [], []
     for qs, qe, ks, ke, offset in spans:
         count, residual = divmod(offset + qe - qs, ratio)
@@ -356,16 +417,19 @@ def _batched_packed_indexer(q, k, weights, topk, ratio, spans, return_scores):
         keys = k[start:end]
     else:
         keys = torch.cat([k[start:end] for start, end in k_spans])
+    qc, kc, *rem = _packed_int32(
+        layout, q.device, (q_spans, k_spans), residuals if ratio > 1 else None
+    )
     options = dict(
-        cu_seqlens_q=_prefix(q_spans, q.device),
-        cu_seqlens_k=_prefix(k_spans, k.device),
+        cu_seqlens_q=qc,
+        cu_seqlens_k=kc,
         layout_q="TND",
         layout_k="TND",
         mask_mode=3,
         cmp_ratio=ratio,
     )
     if ratio > 1:
-        options["cmp_residual_k"] = torch.tensor(residuals, dtype=torch.int32, device=q.device)
+        options["cmp_residual_k"] = rem[0]
     metadata = cann_ops_transformer.lightning_indexer_metadata(
         q.size(1),
         1,
@@ -601,7 +665,7 @@ class _PaddingOnlyAttention(torch.autograd.Function):
 def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None):
     segments, compressed_base, window, ratio, mapping, topk = layout
     if (
-        torch.npu.is_current_stream_capturing()
+        is_stream_capturing()
         or q.dtype not in (torch.bfloat16, torch.float16)
         or kv.dtype != q.dtype
         or sink.dtype != torch.float32
@@ -647,7 +711,9 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
             continue
         qr, kr, cr, residual = zip(*docs)
         rows = _row_selection(qr, device)
-        qc, raw_cu = _prefix(qr, device), _prefix(kr, device)
+        qc, raw_cu, *extra = _packed_int32(
+            segments, device, (qr, kr, cr) if has_cmp else (qr, kr), residual if has_cmp else None
+        )
         query = q[rows].contiguous()
         raw = kv[_row_selection(kr, device)][:, None].contiguous()
         opts = dict(
@@ -673,8 +739,7 @@ def _native_packed_csa_attention(q, kv, sink, scale, layout, indexer_inputs=None
         if has_cmp:
             idx = mapping[_row_selection(cr, device)].long()
             compressed = kv.index_select(0, idx + compressed_base)[:, None]
-            cmp_cu = _prefix(cr, device)
-            rem = torch.tensor(residual, device=device, dtype=torch.int32)
+            cmp_cu, rem = extra
             opts.update(cu_seqlens_cmp_kv=cmp_cu, cmp_residual_kv=rem)
             lengths["max_seqlen_cmp_kv"] = max(b - a for a, b in cr)
             if topk is not None:

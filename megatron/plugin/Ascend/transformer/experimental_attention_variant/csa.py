@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from functools import partial
 
 import torch
+import torch.distributed as dist
 
 from megatron.core.tensor_parallel.mappings import (
     async_gather_from_sequence_parallel_region,
@@ -22,6 +23,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     rotate_activation,
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+from megatron.plugin.platform import get_platform
 
 
 @contextmanager
@@ -77,6 +79,67 @@ def validate_packed_backend(config, device, attention):
         sparse_loss=use_loss and config.dsa_indexer_use_sparse_loss,
         needs_grad=needs_grad,
     )
+
+
+def _agree_gather(cp, layout, k, kv):
+    """Decide whether the CP group can share a layout and a single K/KV gather.
+
+    Every indexer rank joins, including ranks without a usable layout. A
+    missing KV means this rank wants to launch K before projecting KV. The
+    original two gathers already require equal shapes and dtypes across ranks.
+    """
+    if cp.size() == 1:
+        return layout, False
+    compatible = (
+        kv is not None
+        and k.ndim == kv.ndim == 2
+        and k.size(0) == kv.size(0)
+        and k.numel() > 0
+        and kv.numel() > 0
+        and k.device == kv.device
+        and k.dtype == kv.dtype
+    )
+    # 0 = no cached layout, 1 = separate gathers, 2 = paired gather.
+    # A rank without a layout (including capture) always votes zero and
+    # already knows the minimum, so it never has to read a device scalar.
+    mode = 0 if layout is None else 1 + int(compatible)
+    vote = k.new_full((1,), mode, dtype=torch.int32)
+    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=cp)
+    agreed = vote.item() if mode else 0
+    return (layout if agreed else None), agreed == 2
+
+
+def _wait_pair(handle, k_width):
+    """Restore both original contiguous rank-major layouts before first use."""
+    joined = handle.wait()
+    k, kv = joined.split((k_width, joined.size(1) - k_width), dim=1)
+    return k.contiguous(), kv.contiguous()
+
+
+def overlap_transform_thd(
+    self, tensor: torch.Tensor, is_first_in_seg: torch.Tensor, fill_value: float = 0
+) -> torch.Tensor:
+    """Use a broadcast mask instead of a boolean scatter for the NPU predecessor rows."""
+    if (
+        tensor.device.type != "npu"
+        or get_platform().platform_name() != "npu"
+        or tensor.ndim != 4
+        or self.head_dim <= 0
+        or tensor.size(-1) != 2 * self.head_dim
+        or is_first_in_seg.dtype != torch.bool
+        or is_first_in_seg.shape != (tensor.size(0),)
+        or is_first_in_seg.device != tensor.device
+    ):
+        from megatron.core.transformer.experimental_attention_variant.csa import Compressor
+
+        return Compressor._overlap_transform_thd.__wrapped__(
+            self, tensor, is_first_in_seg, fill_value=fill_value
+        )
+
+    left, right = tensor.split(self.head_dim, dim=-1)
+    previous = torch.roll(left, shifts=1, dims=0)
+    previous.masked_fill_(is_first_in_seg[:, None, None, None], fill_value)
+    return torch.cat((previous, right), dim=1)
 
 
 def _project_indexer(indexer, x, qr, cu, start, max_len, config):
@@ -139,51 +202,64 @@ def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed
                 x, boundary_hidden, cu, start, cp_size, ratio
             )
         else:
-            inputs = layout.compressor.gather(x, boundary_hidden)
+            inputs = layout.gather_compressor(x, boundary_hidden, self.compressor)
         compact, groups, positions, compressed, mapping = inputs
         meta = dict(
             max_seqlen_q=max_len, compressed_group_ids=groups, compressed_position_ids=positions
         )
-        overlap = (
-            cp_size > 1
-            and layout is not None
-            and indexer is not None
-            and training
-            and sparse
-            and coeff > 0
-        )
-        # Every rank launches K before KV. The two projections below overlap the
-        # gathers and must not consume the output buffers until wait() returns.
+
+        def project_kv():
+            with _profile("dsv4_cp_attention_kv_compressor"):
+                return self.compressor.forward_packed(compact, cu, **meta).squeeze(1)
+
+        pair = overlap = False
+        kv_local = None
         if indexer is not None:
             if x.size(1) != 1:
                 raise RuntimeError("DSv4 THD CP indexer expects bsz=1.")
             with _profile("dsv4_cp_indexer_k_compressor"):
-                k_local = indexer.compressor.forward_packed(compact.detach(), cu, **meta)
+                k_local = indexer.compressor.forward_packed(compact.detach(), cu, **meta).squeeze(1)
+            # Only the no-grad checkpoint pass and deferred-gradient path
+            # can pair the gathers. Preserve early K launch on the other paths.
+            sparse_training = cp_size > 1 and self.training and sparse and coeff > 0
+            if sparse_training and layout is not None:
+                kv_local = project_kv()
+            layout, pair = _agree_gather(cp, layout, k_local, kv_local)
+            overlap = sparse_training and layout is not None and torch.is_grad_enabled()
             with _profile("dsv4_cp_indexer_k_all_gather_launch"):
-                k_local = k_local.squeeze(1)
                 if overlap:
                     k_edge, k_state = defer_reduce_scatter_wait(
                         k_local, "dsv4_cp_indexer_k_reduce_scatter_wait"
                     )
                     k_local = k_local.detach()
-                k_handle = async_gather_from_sequence_parallel_region(k_local, group=cp)
+                if not pair:
+                    k_handle = async_gather_from_sequence_parallel_region(k_local, group=cp)
 
-        with _profile("dsv4_cp_attention_kv_compressor"):
-            kv_local = self.compressor.forward_packed(compact, cu, **meta)
+        if kv_local is None:
+            kv_local = project_kv()
         with _profile("dsv4_cp_attention_kv_all_gather_launch"):
-            kv_local = kv_local.squeeze(1)
             if overlap:
                 kv_edge, kv_state = defer_reduce_scatter_wait(
                     kv_local, "dsv4_cp_attention_kv_reduce_scatter_wait"
                 )
                 kv_local = kv_local.detach()
-            kv_handle = async_gather_from_sequence_parallel_region(kv_local, group=cp)
+            if pair:
+                # The handle retains the packed input until its first consumer.
+                pair_handle = async_gather_from_sequence_parallel_region(
+                    torch.cat((k_local, kv_local), dim=1), group=cp
+                )
+            else:
+                kv_handle = async_gather_from_sequence_parallel_region(kv_local, group=cp)
 
         if indexer is not None:
             with _profile("dsv4_cp_indexer_q_weights"):
                 iq, weights = _project_indexer(indexer, x, qr, cu, start, max_len, self.config)
             with _profile("dsv4_cp_indexer_k_all_gather_wait"):
-                ik = k_handle.wait()
+                if pair:
+                    ik, compressed_kv = _wait_pair(pair_handle, k_local.size(1))
+                    del pair_handle
+                else:
+                    ik = k_handle.wait()
             with _profile("dsv4_cp_indexer_topk"):
                 # Only dense KL differentiates through the sequence-major view.
                 # The sparse objective consumes the original rank-major gather.
@@ -203,8 +279,9 @@ def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed
                     max_len,
                     return_scores=training and coeff > 0 and sparse and layout is not None,
                 )
-        with _profile("dsv4_cp_attention_kv_all_gather_wait"):
-            compressed_kv = kv_handle.wait()
+        if not pair:
+            with _profile("dsv4_cp_attention_kv_all_gather_wait"):
+                compressed_kv = kv_handle.wait()
         if overlap:
             compressed_kv, ik = _GatheredKeys.apply(
                 kv_edge, k_edge, compressed_kv, ik, kv_state, k_state, cp

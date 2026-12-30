@@ -405,6 +405,12 @@ register(
 )
 
 register(
+    target="megatron.core.transformer.experimental_attention_variant.csa.Compressor._overlap_transform_thd",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.overlap_transform_thd",
+    vendor="npu",
+)
+
+register(
     target="megatron.core.transformer.experimental_attention_variant.csa.CompressedSparseAttention._forward_packed",
     impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.csa.forward_packed",
     vendor="npu",

@@ -3,7 +3,7 @@
 
 """Pack-local Ascend metadata. Never retain activations, loss edges or per-layer Top-K."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property, partial
 
 import torch
@@ -27,6 +27,7 @@ class IndexerLayout:
     rows: int
     ratio: int
     exchange: tuple | None = None
+    descriptors: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     @cached_property
     def lengths(self):
@@ -88,12 +89,13 @@ class _GatherPlan:
 
 
 def get_packed_layout(params: PackedSeqParams, global_start, rows, cp_size, halo, window, ratio):
-    """Reuse metadata only for an unchanged, versioned pack outside graph capture."""
+    """Keep host-side spans and versioned caches out of compilation and capture."""
     cu, padded = params.cu_seqlens_q, params.cu_seqlens_q_padded
     if (
         not kernels.native_enabled()
         or cu.device.type != "npu"
-        or torch.npu.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+        or kernels.is_stream_capturing()
     ):
         return None
 
@@ -119,6 +121,85 @@ def get_packed_layout(params: PackedSeqParams, global_start, rows, cp_size, halo
     return layout
 
 
+def _covered_prefix(starts, limits, mapping, capacity):
+    """Verify every physical row reachable by a nonnegative, causally valid ID."""
+    # Widen INT32 arithmetic. Bound each operand as well as the result so
+    # even malformed INT64 metadata cannot wrap and validate an invalid range.
+    end = (starts.long() + limits.long().clamp_min(0)).amax()
+    logical = torch.arange(mapping.numel(), device=mapping.device, dtype=torch.int32)
+    valid = (mapping >= 0) & (mapping < capacity)
+    bounds = (starts >= 0) & (starts <= mapping.numel()) & (limits <= mapping.numel())
+    return bounds.all() & (end <= mapping.numel()) & (valid | (logical >= end)).all()
+
+
+def _pack_valid(layout, topk, mapping, capacity):
+    stamp = layout._coverage
+    extra = layout.segments.cached_extra
+    if (
+        stamp is None
+        or not extra
+        or not extra[0][-1]
+        or type(capacity) is not int
+        or capacity != stamp[0]
+        or topk.ndim != 2
+        or topk.size(0) != layout.rows
+        or topk.dtype not in (torch.int32, torch.int64)
+        or topk.device != mapping.device
+        or any(
+            t is not old or t._version != version
+            for t, (old, version) in zip((mapping, layout.starts, layout.limits), stamp[1])
+        )
+    ):
+        return False
+    return True
+
+
+def _compressor_slices(docs, start, rows, ratio, halo, capacity, coeff):
+    """Lower Core's visible physical groups into contiguous halo and local slices."""
+    # The compressor pools coeff groups per token. The exchange may carry a
+    # wider attention window, so it is not the compression halo.
+    prefix = [docs[0][0], *(row[1] for row in docs)]
+    if prefix[0] != 0 or any(begin != doc[0] or begin > doc[1] for begin, doc in zip(prefix, docs)):
+        return None
+    cu = torch.tensor(prefix, dtype=torch.long, device="cpu")
+    first, counts = packed_layout._visible_groups(cu, start, start + rows, ratio, coeff * ratio)
+    used = 0
+    ranges = []
+    for begin, offset, count in zip(prefix, first.tolist(), counts.tolist()):
+        if not count:
+            continue
+        lo = begin + offset * ratio - start
+        hi = lo + count * ratio
+        if lo < -halo or hi > rows or (ranges and lo < ranges[-1][1]):
+            return None
+        used += hi - lo
+        if ranges and lo == ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], hi)
+        else:
+            ranges.append((lo, hi))
+    if not 0 < used <= capacity:
+        return None
+    # Keep a zero-length autograd edge to the exchange on ranks without a halo read.
+    lo, hi = ranges[0]
+    left = slice(halo + lo, halo + min(hi, 0)) if lo < 0 else slice(0, 0)
+    local = tuple(slice(max(lo, 0), hi) for lo, hi in ranges if hi > 0)
+    return left, local, capacity - used
+
+
+def _gather_slices(hidden, boundary, slices):
+    left, local, padding = slices
+    # Core omits the boundary edge entirely for CP1 with a zero-length halo.
+    parts = [boundary[left]] if boundary.size(0) else []
+    for span in local:
+        parts.append(hidden if span.start == 0 and span.stop == hidden.size(0) else hidden[span])
+    if padding:
+        # The old plan maps invalid source IDs to local row zero, then multiplies by False.
+        parts.append(hidden[:1].expand(padding, *hidden.shape[1:]) * False)
+    elif not local:
+        parts.append(hidden[:0])
+    return torch.cat(parts, dim=0)
+
+
 class _PackedLayout:
     """Static geometry and row ownership of one packed microbatch on this rank."""
 
@@ -127,6 +208,7 @@ class _PackedLayout:
         self.start, self.rows, self.cp_size, self.halo = start, rows, cp_size, halo
         self.window, self.ratio = window, ratio
         self.segments = None
+        self._slices = None
         self.starts = self.limits = None
         self.indexer = None
 
@@ -134,6 +216,35 @@ class _PackedLayout:
     def compressor(self):
         cu = self.cu if self.padded is None else self.padded
         return _GatherPlan.build(cu, self.start, self.cp_size, self.ratio, self.rows, self.halo)
+
+    def gather_compressor(
+        self, hidden: torch.Tensor, boundary: torch.Tensor, compressor
+    ) -> tuple:
+        """Use the native plan until physical spans are available on the host."""
+        plan = self.compressor
+        docs = self.segments.cached_extra if self.segments is not None else None
+        coeff = getattr(compressor, "coff", None)
+        if (
+            not docs
+            or type(coeff) is not int
+            # prepare_cp_compressor_input uses an 8-row halo for ratio 4,
+            # and exactly one group otherwise. A custom compressor may differ.
+            or coeff != (2 if self.ratio == 4 else 1)
+            or getattr(compressor, "compress_ratio", None) != self.ratio
+            or hidden.size(0) != self.rows
+            or boundary.shape != (self.halo, *hidden.shape[1:])
+            or boundary.dtype != hidden.dtype
+            or boundary.device != hidden.device
+        ):
+            return plan.gather(hidden, boundary)
+        if self._slices is None or self._slices[0] != coeff:
+            self._slices = coeff, _compressor_slices(
+                docs, self.start, self.rows, self.ratio, self.halo, plan.local_ids.numel(), coeff
+            )
+        if self._slices[1] is None:
+            return plan.gather(hidden, boundary)
+        result = _gather_slices(hidden, boundary, self._slices[1])
+        return result, *plan.metadata
 
     def indexer_exchange(self, cu, compressed, topk):
         """Pair complementary query halves using the pack's global document boundaries."""
@@ -175,7 +286,7 @@ class _PackedLayout:
             return None
         return peer, front + other_back
 
-    def _prepare_spans(self, cu, real, compressed, has_topk):
+    def _prepare_spans(self, cu, real, compressed, has_topk, mapping=None, capacity=None):
         lengths = (cu if real is None else real).diff()
         row = torch.arange(self.start, self.start + self.rows, device=cu.device, dtype=torch.int32)
         doc = (torch.bucketize(row, cu, right=True) - 1).clamp_max(cu.numel() - 2)
@@ -193,15 +304,38 @@ class _PackedLayout:
             prefix = (self.start + q_end - cu[:-1]).clamp_min(0)
             cmp_end = cmp_start + prefix // self.ratio
             residual = prefix % self.ratio
-        segments = torch.stack(
-            (q_start, q_end, raw_start, raw_end, cmp_start, cmp_end, residual), dim=1
-        )
-        self.segments = kernels.DocumentSpans(segments)
+        columns = (q_start, q_end, raw_start, raw_end, cmp_start, cmp_end, residual)
         if has_topk:
             visible = (row - begin + 1) // self.ratio
             count = compressed.diff()[doc]
             self.starts = compressed[doc, None]
             self.limits = torch.where(valid, torch.minimum(visible, count), 0)[:, None]
+
+        self._coverage = self._slices = None
+        # Only reusable compressor layouts need physical bounds. Transfer them
+        # and the optional coverage proof together with the first attention rows.
+        reusable = self.versions is not None and compressed is not None and self.ratio > 1
+        extra = (cu[:-1], cu[1:]) if reusable else ()
+        if (
+            reusable
+            and has_topk
+            and type(capacity) is int
+            and 0 < capacity <= torch.iinfo(torch.int32).max
+            and isinstance(mapping, torch.Tensor)
+            and mapping.ndim == 1
+            and 0 < mapping.numel() <= torch.iinfo(torch.int32).max
+            and mapping.device == cu.device
+            and all(
+                t.dtype in (torch.int32, torch.int64) and not t.is_inference()
+                for t in (mapping, self.starts, self.limits)
+            )
+            and self.rows > 0
+        ):
+            ok = _covered_prefix(self.starts, self.limits, mapping, capacity)
+            extra += (ok.to(cu.dtype).expand_as(q_start),)
+            versions = tuple((t, t._version) for t in (mapping, self.starts, self.limits))
+            self._coverage = capacity, versions
+        self.segments = kernels.DocumentSpans(torch.stack(columns, dim=1), extra)
 
     def document_layout(
         self,
@@ -216,10 +350,17 @@ class _PackedLayout:
         topk, mapping = compressed_topk, seq_to_rank_row
         if self.segments is None or (topk is not None and self.limits is None):
             self._prepare_spans(
-                cu_seqlens, cu_seqlens_unpadded, cu_seqlens_compressed, topk is not None
+                cu_seqlens,
+                cu_seqlens_unpadded,
+                cu_seqlens_compressed,
+                topk is not None,
+                mapping,
+                compressed_rows,
             )
         if topk is not None:
-            if mapping.numel():
+            if _pack_valid(self, topk, mapping, compressed_rows):
+                topk = topk.masked_fill((topk < 0) | (topk >= self.limits), -1)
+            elif mapping.numel():
                 logical = topk + self.starts
                 physical = mapping[logical.clamp(0, mapping.numel() - 1).long()]
                 valid = (topk >= 0) & (topk < self.limits)

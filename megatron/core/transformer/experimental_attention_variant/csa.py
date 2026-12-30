@@ -610,6 +610,7 @@ class Compressor(MegatronModule):
         nvtx_range_pop("compressor")
         return kv  # [n_compressed, b, head_dim]
 
+    @overridable  # FlagScale Modify
     def _overlap_transform_thd(
         self, tensor: torch.Tensor, is_first_in_seg: torch.Tensor, fill_value: float = 0
     ) -> torch.Tensor:
