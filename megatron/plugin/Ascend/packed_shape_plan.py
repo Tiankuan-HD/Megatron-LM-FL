@@ -1,4 +1,4 @@
-"""Ascend packed SFT shape planning. All ranks use the same immutable plan."""
+"""Ascend shape planning for packed SFT and fixed-length hyper connections."""
 
 import json
 import logging
@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.pipeline_parallel.p2p_communication import _p2p_ops
+from megatron.plugin.platform import get_platform
 
 
 @lru_cache(None)
@@ -19,10 +20,15 @@ def manifest(root):
 
 
 @lru_cache(maxsize=None)
-def _payload_stream(device):
-    stream = torch.npu.Stream(device=device)
+def _payload_stream(platform, device):
+    stream = platform.Stream(device=device)
     logging.getLogger(__name__).info("[pack-pp] FlagCX PP side stream enabled on %s", device)
     return stream
+
+
+def _uses_flagcx(group):
+    backends = dist.get_backend_config(group).lower().replace(" ", "").split(",")
+    return "npu:flagcx" in backends or dist.get_backend(group) == "flagcx"
 
 
 class _PipelineWork:
@@ -33,12 +39,14 @@ class _PipelineWork:
         self.event = event
 
     def wait(self):
-        torch.npu.current_stream(self.device).wait_event(self.event)
+        get_platform().current_stream(self.device).wait_event(self.event)
         return True
 
 
 class ShapePlan:
-    def __init__(self, lengths, table, stage, check, pp, tp, shape, config=None, pp_group=None):
+    def __init__(
+        self, lengths, table, stage, check, pp, tp, shape, config=None, pp_group=None, *, fixed_mhc=False
+    ):
         self.audit = check
         # Backward reverses chunk order but retains the microbatch order.
         count = len(lengths)
@@ -55,20 +63,21 @@ class ShapePlan:
         self.recv_f = queue(stage == 0)
         self.send_b = queue(stage == 0)
         self.recv_b = queue(stage == pp - 1)
+        self.fixed_mhc = fixed_mhc
         self.calls = 0
         self.pp_group = pp_group
         self.stream = None
         self.snapshots = deque()
         self.overlap = (
             not check
-            and pp > 2
+            and (pp > 2 or fixed_mhc)
             and pp_group is not None
             and getattr(config, "overlap_p2p_comm", False)
             and not getattr(config, "batch_p2p_comm", False)
             and not getattr(config, "use_ring_exchange_p2p", False)
             and not getattr(config, "overlap_p2p_comm_warmup_flush", False)
             and not getattr(config, "enable_hetero", False)
-            and not getattr(config, "enable_hyper_connections", False)
+            and (fixed_mhc or not getattr(config, "enable_hyper_connections", False))
             and not getattr(config, "mtp_standalone", False)
             and getattr(config, "pipeline_dtype", None) == torch.bfloat16
         )
@@ -93,34 +102,34 @@ class ShapePlan:
 
     def p2p_ops(self, **kwargs):
         """Use Megatron's peer order and group, moving only payload waits off the compute stream."""
-        if not self.overlap or kwargs["group"] is not self.pp_group:
+        if not self.overlap:
             return _p2p_ops(**kwargs)
+        if kwargs["group"] is not self.pp_group:
+            return self._main_stream_ops(**kwargs)
 
         tensors = {k: v for k, v in kwargs.items() if k.startswith("tensor_") and v is not None}
         if not tensors:
             return _p2p_ops(**kwargs)
         device = next(iter(tensors.values())).device
+        platform = get_platform()
         if (
-            device.type != "npu"
+            platform.platform_name() != "npu"
+            or device.type != platform.device_name()
             or any(
                 t.device != device or t.dtype != torch.bfloat16 or t.ndim != 3 or not t.is_contiguous()
                 for t in tensors.values()
             )
-            or torch.npu.is_current_stream_capturing()
+            or platform.is_current_stream_capturing()
         ):
-            if self.stream is not None:
-                torch.npu.current_stream(self.stream.device).wait_stream(self.stream)
-                self.overlap = False
-            return _p2p_ops(**kwargs)
+            return self._main_stream_ops(**kwargs)
         if self.stream is None:
-            backends = dist.get_backend_config(self.pp_group).lower().replace(" ", "").split(",")
-            if "npu:flagcx" not in backends and dist.get_backend(self.pp_group) != "flagcx":
+            if not self.fixed_mhc and not _uses_flagcx(self.pp_group):
                 return _p2p_ops(**kwargs)
-            self.stream = _payload_stream(device)
+            self.stream = _payload_stream(platform, device)
 
-        main = torch.npu.current_stream(device)
+        main = platform.current_stream(device)
         if main == self.stream or self.stream.device != device:
-            return _p2p_ops(**kwargs)
+            return self._main_stream_ops(**kwargs)
 
         # Keep at most one forward and one backward payload's worth of storage.
         # Megatron may pseudo-free an output as soon as its snapshot is queued.
@@ -132,15 +141,17 @@ class ShapePlan:
                     main.wait_event(done)
                 else:
                     buffer = tensor.new_empty(self.max_shape)
+                if self.fixed_mhc:
+                    tensor.record_stream(main)
                 view = buffer[: tensor.size(0)]
                 view.copy_(tensor.detach())
                 kwargs[name] = view
                 snapshots.append(buffer)
-        ready = torch.npu.Event()
+        ready = platform.Event()
         ready.record(main)
         side = self.stream
         side.wait_event(ready)
-        with torch.npu.stream(side):
+        with platform.stream(side):
             for name in tensors:
                 kwargs[name].record_stream(side)
             # Post all peers before waiting. FlagCX enqueues Work.wait on the current stream.
@@ -148,7 +159,9 @@ class ShapePlan:
             for work in requests.values():
                 if work.wait() is False:
                     raise RuntimeError("FlagCX pipeline transfer failed")
-            done = torch.npu.Event()
+            if self.fixed_mhc and requests.keys() != {k.removeprefix("tensor_") for k in tensors}:
+                raise RuntimeError("Incomplete mHC pipeline transfers")
+            done = platform.Event()
             done.record(side)
 
         self.snapshots.extend((done, buffer) for buffer in snapshots)
@@ -161,20 +174,83 @@ class ShapePlan:
             for name in requests
         }
 
+    def _main_stream_ops(self, **kwargs):
+        """Drain earlier snapshots before posting this and all later transfers in Core."""
+        if self.stream is not None:
+            get_platform().current_stream(self.stream.device).wait_stream(self.stream)
+        self.overlap = False
+        return _p2p_ops(**kwargs)
+
     def complete(self):
         return not any((self.send_f, self.send_b, self.recv_f, self.recv_b))
 
     def finish(self):
         if self.stream is not None:
-            torch.npu.current_stream(self.stream.device).wait_stream(self.stream)
+            get_platform().current_stream(self.stream.device).wait_stream(self.stream)
         if not self.complete():
             raise RuntimeError("PP schedule ended with unconsumed shapes")
+        if self.fixed_mhc:
+            self.snapshots.clear()
+
+
+def _fixed_mhc_plan(config, table, stage, pp, tp, shape):
+    """Reuse the interleaved schedule and its already-sharded, per-rank tensor shape."""
+    if (
+        pp < 2
+        or not table
+        or not isinstance(shape, (list, tuple))
+        or len(shape) != 3
+        or not all(isinstance(n, int) and n > 0 for n in shape)
+        or not getattr(config, "enable_hyper_connections", False)
+        or getattr(config, "cuda_graph_impl", "none") != "none"
+        or getattr(config, "variable_seq_lengths", False)
+        or getattr(config, "mtp_num_layers", None)
+        or getattr(config, "overlap_moe_expert_parallel_comm", False)
+        or getattr(config, "fp8", False)
+        or getattr(config, "fp4", False)
+        or not dist.is_initialized()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    platform = get_platform()
+    if (
+        platform.platform_name() != "npu"
+        or not platform.is_available()
+        or platform.is_current_stream_capturing()
+    ):
+        return None
+    from megatron.core import parallel_state as ps
+
+    group = ps.get_pipeline_model_parallel_group(check_initialized=False)
+    if group is None or isinstance(group, list) or group.size() != pp or group.rank() != stage:
+        return None
+    # Core _p2p_ops uses WORLD in one direction for two-stage pipelines.
+    if not _uses_flagcx(group) or (pp == 2 and not _uses_flagcx(dist.group.WORLD)):
+        return None
+
+    count = len({microbatch for microbatch, _ in table})
+    # ShapePlan accepts lengths before sequence-parallel sharding.
+    shards = tp if getattr(config, "sequence_parallel", False) else 1
+    lengths = [shape[0] * shards] * count
+    try:
+        plan = ShapePlan(lengths, table, stage, False, pp, shards, shape, config, group, fixed_mhc=True)
+    except ValueError:
+        # A non-interleaved or partial schedule cannot use the packed queues.
+        return None
+    return plan if plan.overlap else None
 
 
 def begin(config, table, stage, pp, cp, tp, shape, forward_only):
-    """Use the training cache for compatible packed schedules, otherwise exchange shapes."""
+    """Use the schedule's P2P overlap policy for fixed mHC and retain packed SFT replay."""
+    if forward_only or get_platform().platform_name() != "npu":
+        return None
+    if not getattr(config, "variable_seq_lengths", False):
+        if not getattr(config, "overlap_p2p_comm", False):
+            return None
+        return _fixed_mhc_plan(config, table, stage, pp, tp, shape)
+
     root = os.getenv("PACK_DIR")
-    if not root or forward_only or not config.variable_seq_lengths or not config.sequence_parallel:
+    if not root or not config.sequence_parallel:
         return None
     from megatron.core import parallel_state as ps
     from megatron.training import get_args
