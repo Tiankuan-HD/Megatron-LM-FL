@@ -28,6 +28,7 @@ from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import get_pg_size, is_te_min_version
+from megatron.plugin.decorators import overridable
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
@@ -45,6 +46,22 @@ else:
 def _q_rms_norm(q: torch.Tensor, eps: float) -> torch.Tensor:
     """Fused RMS normalization for query tensor (no learnable weight)."""
     return q * torch.rsqrt(q.square().mean(-1, keepdim=True) + eps)
+
+
+@overridable
+def _grouped_output_projection(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project each group independently, preserving the leading token dimensions."""
+    return torch.einsum("...gd,grd->...gr", x, weight)
+
+
+def _project_and_flatten_groups(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Project ``[..., G, D]`` with ``[G, R, D]`` weights and return ``[..., G * R]``."""
+    # Keep lazy imports and the eager override cache outside compiled graphs.
+    project = _grouped_output_projection
+    if torch.compiler.is_compiling():
+        project = project.__wrapped__
+    out = project(x, weight)
+    return out.reshape(out.shape[:-2] + (-1,))
 
 
 @dataclass
@@ -493,8 +510,7 @@ class DSv4HybridAttention(Attention):
         wo_a_weight = self.linear_o_group_proj.view(
             self.output_projection_local_groups, self.config.o_lora_rank, -1
         )
-        core_attn_out = torch.einsum("...gd,grd->...gr", core_attn_out, wo_a_weight)
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
+        core_attn_out = _project_and_flatten_groups(core_attn_out, wo_a_weight)
 
         # =================
         # Output. [sq, b, h]
