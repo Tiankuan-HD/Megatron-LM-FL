@@ -132,6 +132,10 @@ class PlatformNPU(PlatformBase):
     def current_stream(self, device_index=None):
         return torch_npu.npu.current_stream(device_index)
 
+    def is_current_stream_capturing(self) -> bool:
+        """Return whether the current NPU stream is capturing a graph."""
+        return torch_npu.npu.is_current_stream_capturing()
+
     def default_stream(self, device_index=None):
         return torch_npu.npu.default_stream(device_index)
 
