@@ -246,6 +246,7 @@ def get_capacity(
     return capacity
 
 
+@overridable  # FlagScale Modify
 def get_tokens_per_expert_and_token_count(
     routing_map: torch.Tensor,
     reduce_group: torch.distributed.ProcessGroup,

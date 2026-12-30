@@ -425,6 +425,12 @@ register(
 
 
 register(
+    target="megatron.core.transformer.moe.moe_utils.get_tokens_per_expert_and_token_count",
+    impl="megatron.plugin.Ascend.transformer.moe.router.get_tokens_per_expert_and_token_count",
+    vendor="npu",
+)
+
+register(
     target="megatron.core.transformer.moe.router.TopKRouter._use_aux_loss_fusion",
     impl="megatron.plugin.Ascend.transformer.moe.router.use_aux_loss_fusion",
     vendor="npu",
