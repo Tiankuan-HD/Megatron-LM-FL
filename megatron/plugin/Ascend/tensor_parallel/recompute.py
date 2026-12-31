@@ -1,13 +1,12 @@
 """Checkpoint-local activation replay for packed BF16 sequence parallel training.
 
-The original checkpoint owns RNG restoration and the lifetime of each recording.
+The public TE checkpoint runs both passes with the Megatron RNG tracker.
 """
 
 import atexit
 import os
 import weakref
 from collections import Counter, deque
-from contextlib import nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
@@ -17,8 +16,10 @@ import torch.distributed as dist
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from megatron.core import parallel_state as mpu
+from megatron.plugin.platform import get_platform
 
 _ACTIVE = ContextVar("ascend_activation_replay", default=None)
+_SUSPENDED = object()  # Inside a checkpoint, but no queue can be consumed here.
 _GIB = 1 << 30
 _stats = Counter()
 
@@ -31,7 +32,8 @@ def _report_replay():
 
 
 def active_replay():
-    return _ACTIVE.get()
+    state = _ACTIVE.get()
+    return None if state is _SUSPENDED else state
 
 
 def supports_parallel_layout():
@@ -51,14 +53,16 @@ def supports_parallel_layout():
 
 
 def _limits(x):
+    platform = get_platform()
     if (
-        not isinstance(x, torch.Tensor)
-        or x.device.type != "npu"
+        platform.platform_name() != "npu"
+        or not isinstance(x, torch.Tensor)
+        or x.device.type != platform.device_name()
         or x.dtype != torch.bfloat16
         or x.ndim != 3
         or x.shape[1] != 1
         or not supports_parallel_layout()
-        or torch.npu.is_current_stream_capturing()
+        or platform.is_current_stream_capturing()
     ):
         return None
 
@@ -78,6 +82,8 @@ def _limits(x):
         getattr(args, "experimental_attention_variant", None) != "gated_delta_net"
         or not getattr(args, "sequence_parallel", False)
         or getattr(args, "num_experts", None)
+        or getattr(args, "fp8", None)
+        or getattr(args, "fp4", None)
         or getattr(args, "hidden_size", None) != x.shape[-1]
         or x.shape[-1] <= 0
         or not isinstance(max_tokens, int)
@@ -194,10 +200,12 @@ class _Recording:
         if not self.rows:
             return None, True
         expected, saved = self.rows.popleft()
-        if key is None or expected is None or saved is None:
+        if key is None or expected is None:
             return None, False
         if expected != key:
             return None, True
+        if saved is None:
+            return None, False
         if not isinstance(saved, _Saved) and saved.loaded is None:
             return None, False
         try:
@@ -205,25 +213,63 @@ class _Recording:
         except RuntimeError:
             return None, True
 
+    def __enter__(self):
+        from megatron.core.tensor_parallel import random
 
-def _attention_context(recording):
-    from transformer_engine.plugin.core.manager import get_default_manager
+        # Autograd enters the same checkpoint once under no_grad and again
+        # under enable_grad. Only the first backward can consume the queues.
+        recording = None if self.replaying else self
+        if recording is not None and torch.is_grad_enabled():
+            self.replaying = True
+            _stats["replay"] += 1
+            self.prefetch_rows()
+        self.was_checkpointing = random.is_checkpointing()
+        random._set_checkpointing()
+        self.token = _ACTIVE.set(recording if recording is not None else _SUSPENDED)
+        return recording
 
-    manager = get_default_manager()
+    def __exit__(self, exc_type, exc, tb):
+        from megatron.core.tensor_parallel import random
+
+        _ACTIVE.reset(self.token)
+        if not self.was_checkpointing:
+            random._unset_checkpointing()
+        if self.replaying or exc_type is not None:
+            pending = bool(self.ops or self.rows)
+            self.ops.clear()
+            self.rows.clear()
+            if exc_type is None and pending:
+                raise RuntimeError("Checkpoint replay skipped recorded operations")
+
+
+def _native_checkpoint(function, distribute_saved_activations, *args):
+    """Keep a native child checkpoint out of its parent's replay queues."""
+    from megatron.core.tensor_parallel import random
+
+    original = random.checkpoint.__wrapped__
+    if _ACTIVE.get() is None:
+        return original(function, distribute_saved_activations, *args)
+
+    # A native child runs under no_grad even when the parent is recomputing.
+    # Hide the MG recording and suspend both phases of the shared TE context.
+    # The child will own its own queues when rebuilt under enable_grad.
+    outer = active_replay()
+    token = _ACTIVE.set(_SUSPENDED)
+    if outer is not None:
+        phase = outer.replaying
+        outer.replaying = None
     try:
-        selected = manager.get_selected_impl_id("get_flash_attention_class")
-    except RuntimeError:
-        return nullcontext()
-    if selected != "vendor.npu":
-        return nullcontext()
-    cls = manager.call("get_flash_attention_class")
-    context = getattr(cls, "replay_context", None)
-    return context(recording.apply) if context is not None else nullcontext()
+        return original(function, distribute_saved_activations, *args)
+    finally:
+        if outer is not None:
+            outer.replaying = phase
+        _ACTIVE.reset(token)
+        # Native CheckpointFunction.forward clears this flag on return.
+        random._set_checkpointing()
 
 
 def checkpoint(function, distribute_saved_activations, *args):
     """Scope replay to one non-sharded checkpoint and restore outer state on exit."""
-    from megatron.core.tensor_parallel.random import checkpoint as original
     from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
     if (
@@ -233,35 +279,33 @@ def checkpoint(function, distribute_saved_activations, *args):
         or is_graph_warmup()
         or is_graph_capturing()
     ):
-        return original.__wrapped__(function, distribute_saved_activations, *args)
+        return _native_checkpoint(function, distribute_saved_activations, *args)
     limits = _limits(args[0])
     if limits is None:
         _stats["bypass"] += 1
-        return original.__wrapped__(function, distribute_saved_activations, *args)
+        return _native_checkpoint(function, distribute_saved_activations, *args)
+
+    from transformer_engine.pytorch import checkpoint as te_checkpoint
+
+    from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 
     _stats["record"] += 1
     recording = _Recording(limits)
 
+    def contexts():
+        return recording, recording
+
     @wraps(function)
     def run(*inputs):
-        # A second backward must recompute after the first replay consumed its queues.
-        if recording.replaying:
-            return function(*inputs)
-        recording.replaying = torch.is_grad_enabled()
-        token = _ACTIVE.set(recording)
-        try:
-            if recording.replaying:
-                _stats["replay"] += 1
-                recording.prefetch_rows()
-            with _attention_context(recording):
-                result = function(*inputs)
-            if recording.replaying and (recording.ops or recording.rows):
-                raise RuntimeError("Checkpoint replay skipped recorded operations")
-            return result
-        finally:
-            _ACTIVE.reset(token)
-            if recording.replaying:
-                recording.ops.clear()
-                recording.rows.clear()
+        # A callable also covers modules whose TE operations are children of a closure.
+        return function(*inputs)
 
-    return original.__wrapped__(run, distribute_saved_activations, *args)
+    return te_checkpoint(
+        run,
+        *args,
+        use_reentrant=True,
+        distribute_saved_activations=False,
+        get_rng_state_tracker=get_cuda_rng_tracker,
+        tp_group=mpu.get_tensor_model_parallel_group(),
+        context_fn=contexts,
+    )
