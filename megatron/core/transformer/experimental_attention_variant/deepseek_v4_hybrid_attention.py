@@ -42,6 +42,7 @@ else:
     TEColumnParallelLinear, TELinear, set_save_original_input = (None, None, None)
 
 
+@overridable
 @torch.compile
 def _q_rms_norm(q: torch.Tensor, eps: float) -> torch.Tensor:
     """Fused RMS normalization for query tensor (no learnable weight)."""
@@ -752,7 +753,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             # q: [num_tokens, n, q_head_dim]
             q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            q = _q_rms_norm(q, self.config.layernorm_epsilon)
+            # Keep the plugin lookup outside compiled graphs, as for grouped projection.
+            norm = _q_rms_norm.__wrapped__ if torch.compiler.is_compiling() else _q_rms_norm
+            q = norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:

@@ -398,6 +398,12 @@ register(
 )
 
 register(
+    target="megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention._q_rms_norm",
+    impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.query_norm.q_rms_norm",
+    vendor="npu",
+)
+
+register(
     target="megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention._grouped_output_projection",
     impl="megatron.plugin.Ascend.transformer.experimental_attention_variant.grouped_output_projection.grouped_output_projection",
     vendor="npu",
