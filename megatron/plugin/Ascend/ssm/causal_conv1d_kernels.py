@@ -1,8 +1,8 @@
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
+
+from megatron.plugin.platform import get_platform
 
 
 @triton.jit
@@ -115,13 +115,8 @@ def _reduce(P, DW, DBIAS, D: tl.constexpr, K: tl.constexpr, SPLITS: tl.constexpr
                 tl.store(DBIAS + c, v, c < D)
 
 
-@lru_cache(maxsize=None)
-def _cores(device):
-    return int(triton.runtime.driver.active.utils.get_device_properties(device)["num_vectorcore"])
-
-
 def _grid(x, tasks):
-    return (max(1, min(tasks, _cores(x.device.index))),)
+    return (max(1, min(tasks, get_platform().get_vector_core_count(x.device.index))),)
 
 
 def _channel_block(tensor, preferred):

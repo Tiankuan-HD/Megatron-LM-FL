@@ -4,6 +4,8 @@
 
 import torch
 
+from megatron.plugin.platform import get_platform
+
 # Validated Ascend layouts. The standalone indexer accepts wider lists than sparse MLA.
 _KV_DIM, _ROPE_DIM = 512, 64
 _SUPPORTED_DSA_HEAD_COUNTS = (16, 64)
@@ -24,11 +26,13 @@ def validate_dsa_kernel_backend(config):
     """Check Ascend dependencies only for the selected DSA provider."""
     if not supports_attention_variant(config):
         return
+    from megatron.plugin.platform.platform_npu import PlatformNPU
+
     try:
         import torch_npu
     except (ImportError, OSError) as exc:
         raise RuntimeError("dsa_kernel_backend='npu' requires torch_npu.") from exc
-    if not torch.npu.is_available():
+    if not PlatformNPU.is_runtime_available():
         raise RuntimeError("dsa_kernel_backend='npu' requires an available NPU.")
 
     for name in (
@@ -432,7 +436,7 @@ def _supported(q, k, weights, starts, ends, topk, use_relu, cp_size):
         return False
     if starts.shape != ends.shape or starts.ndim != 1 or starts.numel() != q.size(0):
         return False
-    if torch.npu.is_current_stream_capturing():
+    if get_platform().is_current_stream_capturing():
         return False
     return starts.dtype in (torch.int32, torch.int64) and ends.dtype in (torch.int32, torch.int64)
 
@@ -495,7 +499,7 @@ def _all_query_rows_valid(query_valid_rows):
 
 
 def _supports_absorbed_attention_layout(query, key, v_channels=_KV_DIM):
-    if query.device.type != "npu" or torch.npu.is_current_stream_capturing():
+    if query.device.type != "npu" or get_platform().is_current_stream_capturing():
         return False
     if query.ndim != 4 or key.ndim != 4 or key.size(2) != 1:
         return False

@@ -1,25 +1,26 @@
 # Adopted from DeepSpeed Accelerator, https://github.com/deepspeedai/DeepSpeed/
 
+import functools
+import logging
 import os
 import sys
-import functools
+import threading
+
 import torch
 
 from .platform_base import PlatformBase
-import threading
-import logging
 
 logger = logging.getLogger(__name__)
 
-import math
-from functools import wraps
-import torch.distributed
-import importlib.metadata
-
 import importlib
+import importlib.metadata
 import inspect
+import math
 import types
-from typing import Dict, Union, List
+from functools import wraps
+from typing import Dict, List, Union
+
+import torch.distributed
 
 try:
     import torch_npu
@@ -36,9 +37,16 @@ class PlatformNPU(PlatformBase):
     def __init__(self):
         self._name = 'npu'
 
+    @staticmethod
+    def is_runtime_available() -> bool:
+        """Probe an explicitly requested NPU backend without selecting a platform."""
+        runtime = getattr(torch, "npu", None)
+        return runtime is not None and runtime.is_available()
+
     def is_available(self):
         try:
             import torch
+
             # Determine if we are on a NPU device.
             if torch_npu.npu.device_count() > 0 and torch_npu.npu.is_available():  # ignore-npu
                 return True
@@ -49,6 +57,23 @@ class PlatformNPU(PlatformBase):
 
     def get_device_properties(self, device_index=None):
         return torch_npu.npu.get_device_properties(device_index)
+
+    @functools.lru_cache(maxsize=None)
+    def get_vector_core_count(self, device_index: int) -> int:
+        """Return the Ascend Triton launch capacity for a concrete device index."""
+        import triton
+
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        return int(props["num_vectorcore"])
+
+    def has_plain_storage(self, tensor: torch.Tensor) -> bool:
+        """Contiguous views may still have a blocked physical format on Ascend."""
+        get_format = getattr(torch_npu, "get_npu_format", None)
+        return callable(get_format) and get_format(tensor) in (0, 2)  # NCHW or ND
+
+    def is_matmul_hf32_enabled(self) -> bool:
+        """Read the current matmul precision policy without changing it."""
+        return torch_npu.npu.matmul.allow_hf32
 
     def get_device_capability(self, device_index=None):
         return 9, 0
@@ -73,6 +98,10 @@ class PlatformNPU(PlatformBase):
 
     def device(self, device_index=None):
         return torch.device('npu', device_index)
+
+    def device_context(self, device: torch.device | int) -> 'torch_npu.npu.device':
+        """Select the NPU for a scoped launch and restore the caller's device on exit."""
+        return torch_npu.npu.device(device)
 
     def set_device(self, device_index):
         torch_npu.npu.set_device(device_index)

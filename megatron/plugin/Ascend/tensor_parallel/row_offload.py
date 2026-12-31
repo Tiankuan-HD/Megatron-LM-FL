@@ -5,6 +5,8 @@ import weakref
 
 import torch
 
+from megatron.plugin.platform import get_platform
+
 _SLOT_BYTES = 160 << 20
 _MAX_SLOTS = (10 << 30) // _SLOT_BYTES
 
@@ -40,7 +42,7 @@ class _Copies:
 
     def pin(self):
         x = torch.empty(self.numel, device="cpu", dtype=torch.bfloat16, pin_memory=True)
-        if not x.is_pinned():
+        if not self.api.is_pinned(x):
             raise RuntimeError("FC2 host buffer is not pinned")
         return x
 
@@ -125,7 +127,7 @@ class _HostShard:
 class _Pool:
     def __init__(self):
         self.lock = threading.RLock()
-        self.io = _Copies(2, torch.npu, _SLOT_BYTES)
+        self.io = _Copies(2, get_platform(), _SLOT_BYTES)
         self.free = []
         self.allocated = 0
 
@@ -157,7 +159,8 @@ def offload(output):
     """Use one pool per rank. Unsupported shards are ordinary cache misses."""
     global _pool
     if (
-        output.dtype != torch.bfloat16
+        output.device.type != "npu"
+        or output.dtype != torch.bfloat16
         or not output.is_contiguous()
         or output.numel() * output.element_size() > _SLOT_BYTES
     ):

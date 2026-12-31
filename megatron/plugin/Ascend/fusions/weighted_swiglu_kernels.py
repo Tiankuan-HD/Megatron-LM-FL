@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from megatron.plugin.platform import get_platform
+
 
 @triton.jit(do_not_specialize=["ROWS"])
 def _weighted_swiglu_backward(
@@ -65,13 +67,6 @@ def _weighted_swiglu_backward(
         tl.store(DW + r, total, r < ROWS)
 
 
-@lru_cache(maxsize=None)
-def _vector_cores(device_index):
-    """Read the Ascend backend's required vector-core count."""
-    props = triton.runtime.driver.active.utils.get_device_properties(device_index)
-    return int(props["num_vectorcore"])
-
-
 def weighted_swiglu_backward(g, y, weights, native_grad_rounding):
     """Launch a single kernel, preserving promoted products and FP32 row reductions."""
     width = y.shape[-1] // 2
@@ -87,7 +82,7 @@ def weighted_swiglu_backward(g, y, weights, native_grad_rounding):
     # Bound UB usage: width 4352 overflows with a full power-of-two row tile.
     block_c = min(1024, triton.next_power_of_2(width))
     block_r = min(4, max(1, 2048 // block_c))
-    grid = min(triton.cdiv(rows, block_r), _vector_cores(y.device.index))
+    grid = min(triton.cdiv(rows, block_r), get_platform().get_vector_core_count(y.device.index))
     _weighted_swiglu_backward[(grid,)](
         g,
         y,
@@ -225,7 +220,7 @@ def _clamped_launch(x, weights, limit, grad=None):
         weights = weights.expand((*x.shape[:-1], 1)).contiguous()
     block_c = min(512, triton.next_power_of_2(width))
     block_r = min(4, max(1, 1024 // block_c))
-    grid = (min(triton.cdiv(rows, block_r), _vector_cores(x.device.index)),)
+    grid = (min(triton.cdiv(rows, block_r), get_platform().get_vector_core_count(x.device.index)),)
     args = dict(
         ROWS=rows,
         WIDTH=width,

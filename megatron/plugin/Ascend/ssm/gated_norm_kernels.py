@@ -1,10 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 """Shared sigmoid/SiLU gate kernels with FP32 arithmetic and bounded launches."""
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
+
+from megatron.plugin.platform import get_platform
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -52,15 +53,10 @@ def _gate_bwd(
             tl.store(DG + offsets, dg, mask)
 
 
-@lru_cache(maxsize=None)
-def _vector_cores(device_index):
-    props = triton.runtime.driver.active.utils.get_device_properties(device_index)
-    return max(1, min(int(props["num_vectorcore"]), 65535))
-
-
 def _launch_options(tensor):
     block = 2048
-    grid = min(triton.cdiv(tensor.numel(), block), _vector_cores(tensor.device.index))
+    cores = get_platform().get_vector_core_count(tensor.device.index)
+    grid = min(triton.cdiv(tensor.numel(), block), max(1, min(cores, 65535)))
     return grid, block
 
 

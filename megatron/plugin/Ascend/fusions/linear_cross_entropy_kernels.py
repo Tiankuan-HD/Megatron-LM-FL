@@ -1,8 +1,8 @@
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
+
+from megatron.plugin.platform import get_platform
 
 
 @triton.jit(do_not_specialize=["N"])
@@ -95,10 +95,8 @@ def _backward_logits(X, D, Y, Norm, Grad, N, V: tl.constexpr, START: tl.constexp
         )
 
 
-@lru_cache(maxsize=None)
 def _vector_cores(device_index):
-    props = triton.runtime.driver.active.utils.get_device_properties(device_index)
-    return max(1, int(props["num_vectorcore"]))
+    return max(1, get_platform().get_vector_core_count(device_index))
 
 
 def local_statistics(logits: torch.Tensor, labels: torch.Tensor, rank_start: int) -> torch.Tensor:

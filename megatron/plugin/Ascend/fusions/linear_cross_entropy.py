@@ -5,13 +5,15 @@ import torch
 import torch.distributed as dist
 from torch.autograd.function import once_differentiable
 
+from megatron.plugin.platform import get_platform
+
 # Bound saved logits and recompute larger projections one chunk at a time.
 _LOGITS_LIMIT_BYTES = 4 * 1024**3
 _CHUNK_LOGITS_BYTES = 1024**3
 
 
 def _logits_save_limit_bytes(device):
-    total = torch.npu.get_device_properties(device).total_memory
+    total = get_platform().total_memory(device)
     return min(_LOGITS_LIMIT_BYTES, total // 8)
 
 

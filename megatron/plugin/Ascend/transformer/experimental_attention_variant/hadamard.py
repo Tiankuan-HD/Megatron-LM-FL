@@ -7,6 +7,8 @@ from functools import lru_cache
 
 import torch
 
+from megatron.plugin.platform import get_platform
+
 
 @lru_cache(maxsize=16)
 @torch.inference_mode(False)
@@ -31,11 +33,11 @@ def _hadamard_transform(x: torch.Tensor, scale: float) -> torch.Tensor:
         x.device.type == "npu"
         and x.dtype in (torch.bfloat16, torch.float16)
         and 1 < width <= 256
-        and not torch.npu.matmul.allow_hf32
-        and not torch.npu.is_current_stream_capturing()
+        and not get_platform().is_matmul_hf32_enabled()
+        and not get_platform().is_current_stream_capturing()
     ):
         matrix = _hadamard_matrix(width, x.device)
-        with torch.autocast(device_type="npu", enabled=False):
+        with torch.autocast(device_type=x.device.type, enabled=False):
             parts = [
                 ((rows.float() @ matrix) * scale).to(x.dtype)
                 for rows in x.reshape(-1, width).split(rows_per_chunk)

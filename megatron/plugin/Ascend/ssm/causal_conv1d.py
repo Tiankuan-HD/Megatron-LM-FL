@@ -6,6 +6,8 @@ import os
 import torch
 import torch.nn.functional as F
 
+from megatron.plugin.platform import get_platform
+
 
 def _reference(x, weight, bias, activation):
     output = F.conv1d(x.transpose(1, 2).contiguous(), weight.unsqueeze(1), bias,
@@ -74,7 +76,7 @@ class _PackedConv1d(torch.autograd.Function):
 
         from .causal_conv1d_kernels import PACKED_BT, packed_silu
 
-        with torch.npu.device(x.device):
+        with get_platform().device_context(x.device):
             # FLA caches by object identity. A fresh view invalidates stale tiles after
             # in-place edits without copying the boundaries or synchronizing the host.
             boundaries = cu_seqlens
@@ -89,7 +91,7 @@ class _PackedConv1d(torch.autograd.Function):
         from .causal_conv1d_kernels import packed_backward, packed_silu
 
         x, weight, bias, cu_seqlens, indices = ctx.saved_tensors
-        with torch.npu.device(x.device):
+        with get_platform().device_context(x.device):
             dconv = packed_silu(x, weight, bias, cu_seqlens, indices, grad.contiguous())
             dx, dw, db = packed_backward(
                 x, weight, dconv, cu_seqlens, indices, *ctx.needs_input_grad[:3]

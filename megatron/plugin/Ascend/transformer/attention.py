@@ -5,6 +5,8 @@ from importlib.util import find_spec
 
 import torch
 
+from megatron.plugin.platform import get_platform
+
 _HAS_TRITON = find_spec("triton") is not None
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -14,7 +16,7 @@ class _SigmoidGate(torch.autograd.Function):
     def forward(ctx, x, gate):
         from ..ssm.gated_norm_kernels import gate_forward
 
-        with torch.npu.device(x.device):
+        with get_platform().device_context(x.device):
             output = gate_forward(x, gate, x.dtype, silu=False)
         ctx.save_for_backward(x, gate)
         return output
@@ -36,7 +38,7 @@ class _SigmoidGate(torch.autograd.Function):
 
         from ..ssm.gated_norm_kernels import gate_backward
 
-        with torch.npu.device(x.device):
+        with get_platform().device_context(x.device):
             return gate_backward(
                 x, gate, grad_output.contiguous(), silu=False, needs_input_grad=ctx.needs_input_grad
             )
