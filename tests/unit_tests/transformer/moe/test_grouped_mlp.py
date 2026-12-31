@@ -916,7 +916,17 @@ class TestTEGroupedMLP:
         hidden_states.grad = None
         if dense_dtype is not None:
             from transformer_engine.plugin.core.manager import OpManager, get_default_manager
+            from transformer_engine.pytorch import ops
 
+            public_weights = []
+            grouped_forward = ops.GroupedLinear.fuser_forward
+
+            def record_grouped_forward(self, *args, **kwargs):
+                result = grouped_forward(self, *args, **kwargs)
+                public_weights.append(self.weight)
+                return result
+
+            monkeypatch.setattr(ops.GroupedLinear, "fuser_forward", record_grouped_forward)
             op = "te_general_grouped_gemm_for_grouped_tensor"
             manager, dispatch = get_default_manager(), OpManager.call
             assert manager.get_selected_impl_id(op) == "vendor.npu"
@@ -933,6 +943,9 @@ class TestTEGroupedMLP:
         output_gmm.mean().backward()
         if dense_dtype is not None:
             assert hidden_states.device.type == output_gmm.device.type == "npu"
+            assert len(public_weights) == 2
+            assert public_weights[0] is self.grouped_mlp.experts.linear_fc1.weight
+            assert public_weights[1] is self.grouped_mlp.experts.linear_fc2.weight
             assert routed == {
                 (True, False, "vendor.npu"),
                 (False, False, "vendor.npu"),
@@ -1338,10 +1351,17 @@ class TestTEGroupedMLP:
                 with pytest.raises(RuntimeError, match="injected grouped GEMM failure"):
                     linear(tokens, [2] * linear.num_gemms)
         elif unsupported == "backend_denied":
-            # With the NPU vendor denied, TE-FL selects another implementation of the
-            # grouped GEMM, so the dense layout must not be offered at all.
-            with with_denied_vendors("NPU"), rejected:
-                replace(npu_dense_config)
+            # Parameter layout is independent of the current execution policy.
+            # A forbidden vendor is detected by TE at execution, before writing output.
+            with with_denied_vendors("NPU"):
+                config = replace(npu_dense_config)
+            linear = MoELayer(config, self.grouped_mlp.submodules).experts.linear_fc1
+            tokens = torch.randn(2 * linear.num_gemms, 16, device="npu", dtype=torch.bfloat16)
+            with with_denied_vendors("NPU"), pytest.raises(
+                RuntimeError, match="No available implementation"
+            ):
+                linear(tokens, [2] * linear.num_gemms)
+            assert linear(tokens, [2] * linear.num_gemms)[0].shape[0] == tokens.size(0)
         else:
             with rejected:
                 replace(
@@ -1356,7 +1376,7 @@ class TestTEGroupedMLP:
     def test_npu_dense_grouped_initialization_changes(
         self, npu_dense_config, monkeypatch, change, meta_init
     ):
-        """Reject changes after config validation or before meta materialization."""
+        """Layout flags must remain stable. Execution policy may vary independently."""
         from contextlib import nullcontext
 
         from transformer_engine.plugin.core.policy import with_denied_vendors
@@ -1372,11 +1392,18 @@ class TestTEGroupedMLP:
             )
             monkeypatch.setenv(flag, "0")
         policy = with_denied_vendors("NPU") if change == "backend" else nullcontext()
-        with policy, pytest.raises(RuntimeError, match="NPU dense grouped weights require"):
+        expected = (
+            nullcontext()
+            if change == "backend"
+            else pytest.raises(RuntimeError, match="NPU dense grouped weights require")
+        )
+        with policy, expected:
             if meta_init:
                 experts.linear_fc1.reset_parameters()
             else:
-                MoELayer(config, self.grouped_mlp.submodules)
+                experts = MoELayer(config, self.grouped_mlp.submodules).experts
+            if change == "backend":
+                assert experts.linear_fc1.weight.shape[0] == experts.linear_fc1.num_gemms
 
     @staticmethod
     def _npu_expert_tensors(layer, optimizer, state=None):

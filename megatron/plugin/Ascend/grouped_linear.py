@@ -8,21 +8,9 @@ import torch
 
 from megatron.plugin.platform import get_platform
 
-_GEMM_OP = "te_general_grouped_gemm_for_grouped_tensor"
 
-
-def _has_npu_grouped_gemm():
-    """Check the selected TE-FL backend before constructing the dense layout."""
-    from transformer_engine.plugin.core.manager import get_default_manager
-
-    manager = get_default_manager()
-    try:
-        return manager.get_selected_impl_id(_GEMM_OP) == "vendor.npu"
-    except RuntimeError:  # nothing is available under the current policy
-        return False
-
-
-def _dense_config(config):
+def supports_dense(config):
+    """Validate the parameter layout. TE selects the implementation at execution."""
     return (
         get_platform().device_name() == "npu"
         and not config.fp8
@@ -37,11 +25,6 @@ def _dense_config(config):
         and int(os.getenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "0")) > 0
         and bool(int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")))
     )
-
-
-def supports_dense(config):
-    """Select the MG-owned dense layout only for the supported NPU contract."""
-    return _dense_config(config) and _has_npu_grouped_gemm()
 
 
 def _expert_partition_dim(self):
@@ -65,6 +48,8 @@ def set_parallel_attributes(self):
     """
     from megatron.core.extensions.transformer_engine import TEGroupedLinear
 
+    if get_platform().device_name() != "npu":
+        return TEGroupedLinear._set_parallel_attributes.__wrapped__(self)
     if (
         self.config.moe_single_grouped_weight
         and not (self.config.fp8 or self.config.fp4)
@@ -98,6 +83,8 @@ def make_grouped_weights(self, defer_init=False):
     """
     from megatron.core.extensions.transformer_engine import TEGroupedLinear
 
+    if get_platform().device_name() != "npu":
+        return TEGroupedLinear.make_grouped_weights.__wrapped__(self, defer_init)
     if getattr(self, "_mg_dense_grouped_weight", False):
         # Already packed. TE re-initializes the parent Parameter in place, and the
         # indexed Parameters no longer exist, so there is nothing to rebuild.
@@ -105,7 +92,7 @@ def make_grouped_weights(self, defer_init=False):
     if not supports_dense(self.config):
         if not (self.config.fp8 or self.config.fp4):
             raise RuntimeError(
-                "NPU dense grouped weights require the configured NPU backend and flags "
+                "NPU dense grouped weights require the configured layout flags "
                 "throughout initialization"
             )
         return TEGroupedLinear.make_grouped_weights.__wrapped__(self, defer_init)
@@ -135,88 +122,28 @@ def get_weight_tensors(self):
     return TEGroupedLinear._get_weight_tensors.__wrapped__(self)
 
 
-def _gemm(a, b, shape, groups, layout, a_splits=None, b_splits=None, d_splits=None):
-    from transformer_engine.plugin import tefl
-    from transformer_engine.pytorch.tensor.storage.grouped_tensor_storage import (
-        GroupedTensorStorage,
-    )
+def _dense_op(self):
+    """Bind the current parent without registering a second checkpoint or DDP parameter."""
+    from transformer_engine.pytorch import ops
 
-    def wrap(data, dims, splits):
-        return GroupedTensorStorage(
-            shape=(prod(dims[:-1]), dims[-1]),
-            dtype=a.dtype if data is None else data.dtype,
-            num_tensors=groups,
-            quantizer=None,
-            data=None if data is None else data.reshape(-1),
-            first_dims=splits,
+    cached = getattr(self, "_dense_grouped_ops", None)
+    if cached is None or cached[0].weight is not self.weight:
+        op = ops.GroupedLinear(
+            self.num_gemms,
+            self.in_features,
+            self.out_features,
+            bias=False,
+            device="meta",
+            dtype=self.weight.dtype,
+            single_grouped_weight=True,
+            split_alignment=1,
         )
-
-    # alpha=beta=None selects the identity epilogue, so the backend hands back its
-    # native result instead of writing into a destination we would have to allocate.
-    output = wrap(None, shape, d_splits)
-    workspace = torch.empty(0, dtype=torch.uint8, device=a.device)
-    tefl.te_general_grouped_gemm_for_grouped_tensor(
-        wrap(a, a.shape, a_splits),
-        layout[0] == "T",
-        wrap(b, b.shape, b_splits),
-        layout[1] == "T",
-        output,
-        None,
-        None,
-        None,
-        None,
-        workspace,
-        workspace,
-        False,
-        0,
-    )
-    return output.rowwise_data.view(shape)
-
-
-class _DenseGroupedLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, weight, splits):
-        flat = x.reshape(-1, x.shape[-1]).contiguous()
-        weight = weight.contiguous()
-        groups, out_features, _ = weight.shape
-        output = _gemm(
-            weight,
-            flat,
-            (flat.shape[0], out_features),
-            groups,
-            "TN",
-            b_splits=splits,
-            d_splits=splits,
-        )
-        # dgrad needs the weight; wgrad needs the input. Save each only when the
-        # corresponding gradient is actually requested.
-        ctx.save_for_backward(
-            flat if ctx.needs_input_grad[1] else None,
-            weight if ctx.needs_input_grad[0] else None,
-            splits,
-        )
-        ctx.input_shape = x.shape
-        ctx.groups = groups
-        ctx.out_features = out_features
-        return output.reshape(*x.shape[:-1], out_features)
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_output):
-        x, weight, splits = ctx.saved_tensors
-        grad_output = grad_output.reshape(-1, ctx.out_features).contiguous()
-        dx = dw = None
-        if ctx.needs_input_grad[0]:
-            flat_shape = (grad_output.shape[0], ctx.input_shape[-1])
-            dx = _gemm(
-                weight, grad_output, flat_shape, ctx.groups, "NN", b_splits=splits, d_splits=splits
-            ).reshape(ctx.input_shape)
-        if ctx.needs_input_grad[1]:
-            weight_shape = (ctx.groups, ctx.out_features, ctx.input_shape[-1])
-            dw = _gemm(
-                x, grad_output, weight_shape, ctx.groups, "NT", a_splits=splits, b_splits=splits
-            )
-        return dx, dw, None
+        op.weight = self.weight
+        # Keep only the operation graph. A new Parameter invalidates the binding,
+        # while storage changes on the same Parameter are visible on every call.
+        cached = (op, ops.Sequential(op))
+        self._dense_grouped_ops = cached
+    return cached
 
 
 def forward_grouped_linear(self, x, m_splits, is_first_microbatch=None):
@@ -235,7 +162,9 @@ def forward_grouped_linear(self, x, m_splits, is_first_microbatch=None):
         raise TypeError("Dense NPU grouped GEMM requires BF16 or FP16 input")
     if x.shape[-1] != self.in_features:
         raise ValueError("Dense grouped input feature dimension does not match the weight")
-    splits = torch.as_tensor(m_splits, dtype=torch.int64, device=x.device)
+    # TE checks the counts before uploading them. Do not send a host list to the
+    # device just to read it back for validation.
+    splits = torch.as_tensor(m_splits, dtype=torch.int64)
     if splits.shape != (self.num_gemms,):
         raise ValueError("Expected one split per local expert")
     x = self.prepare_forward(x, num_gemms=self.num_gemms)
@@ -244,10 +173,16 @@ def forward_grouped_linear(self, x, m_splits, is_first_microbatch=None):
             raise NotImplementedError(
                 "Dense NPU adapter does not support quantized/debug execution"
             )
-        # Cast outside the custom Function so the parent Parameter receives its
-        # own dtype's gradient through autograd, rather than detached TE storage.
-        weight = self.weight.to(dtype=x.dtype)
-        return _DenseGroupedLinear.apply(x, weight, splits)
+        op, sequence = _dense_op(self)
+        flat = x.reshape(-1, self.in_features)
+        if self.weight.dtype == x.dtype and self.weight.is_contiguous():
+            out = sequence(flat, splits)
+        else:
+            # Autocast or a strided parameter must keep its gradient connection to
+            # the original parent. Never cache a differentiable cast across steps.
+            weight = self.weight.to(dtype=x.dtype).contiguous()
+            out = torch.func.functional_call(op, {"weight": weight}, (flat, splits))
+        return out.reshape(*x.shape[:-1], self.out_features)
     finally:
         self.end_forward()
 
