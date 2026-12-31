@@ -1,8 +1,10 @@
 """Ascend shape planning for packed SFT and fixed-length hyper connections."""
 
+import hashlib
 import json
 import logging
 import os
+import struct
 from collections import deque
 from functools import lru_cache
 from pathlib import Path
@@ -193,7 +195,7 @@ class ShapePlan:
             self.snapshots.clear()
 
 
-def _fixed_mhc_plan(config, table, stage, pp, tp, shape):
+def _fixed_mhc_plan(config, table, stage, pp, tp, shape, group):
     """Reuse the interleaved schedule and its already-sharded, per-rank tensor shape."""
     if (
         pp < 2
@@ -219,9 +221,10 @@ def _fixed_mhc_plan(config, table, stage, pp, tp, shape):
         or platform.is_current_stream_capturing()
     ):
         return None
-    from megatron.core import parallel_state as ps
+    if group is None:
+        from megatron.core import parallel_state as ps
 
-    group = ps.get_pipeline_model_parallel_group(check_initialized=False)
+        group = ps.get_pipeline_model_parallel_group(check_initialized=False)
     if group is None or isinstance(group, list) or group.size() != pp or group.rank() != stage:
         return None
     # Core _p2p_ops uses WORLD in one direction for two-stage pipelines.
@@ -240,40 +243,138 @@ def _fixed_mhc_plan(config, table, stage, pp, tp, shape):
     return plan if plan.overlap else None
 
 
-def begin(config, table, stage, pp, cp, tp, shape, forward_only):
-    """Use the schedule's P2P overlap policy for fixed mHC and retain packed SFT replay."""
-    if forward_only or get_platform().platform_name() != "npu":
-        return None
-    if not getattr(config, "variable_seq_lengths", False):
-        if not getattr(config, "overlap_p2p_comm", False):
-            return None
-        return _fixed_mhc_plan(config, table, stage, pp, tp, shape)
-
+def _dynamic_plan(config, table, stage, pp, cp, tp, shape, group):
+    """Build a local proposal without issuing any communication."""
     root = os.getenv("PACK_DIR")
-    if not root or not config.sequence_parallel:
-        return None
+    mode = os.getenv("PACK_MODE")
+    if (
+        not root
+        or mode not in (None, "cache", "shape", "dp", "check", "all")
+        or not config.sequence_parallel
+        or cp != 1
+        or shape[1] != 1
+        or group.size() != pp
+        or group.rank() != stage
+    ):
+        return None, None
+
     from megatron.core import parallel_state as ps
     from megatron.training import get_args
 
     args = get_args()
-    # Each cached length describes one unsplit THD pack.
-    if not getattr(args, "sft_online_packing", False) or cp != 1 or shape[1] != 1:
-        return None
+    # FlagScale's streaming dataset defaults to online packing without a
+    # replay mode. Older PACK_DIR-only callers have no dataset backend flag.
+    backend = getattr(args, "sft_data_backend", None)
+    if (
+        not getattr(args, "sft_online_packing", False)
+        or backend == "swift"
+        or (backend == "megatron" and mode is None)
+    ):
+        return None, None
     world = ps.get_data_parallel_world_size()
     size = args.global_batch_size
-    if args.consumed_train_samples % size or args.rampup_batch_size:
+    if (
+        size <= 0
+        or args.consumed_train_samples < 0
+        or args.consumed_train_samples % size
+        or args.rampup_batch_size
+    ):
         raise ValueError("Packed replay requires a fixed step boundary")
     step = args.consumed_train_samples // size
     row = manifest(root)[step]
     meta = row["settings"]
-    if (meta["dp"] != world or meta["count"] * world != size or meta["alignment"] != tp
-            or meta["capacity"] != shape[0] * tp or meta["seed"] != args.seed
-            or meta["costs"] != list(args.sft_pack_order_costs)
-            or meta["window"] != args.sft_packing_window_size):
+    if (
+        meta["dp"] != world
+        or meta["count"] * world != size
+        or meta["alignment"] != tp
+        or meta["capacity"] != shape[0] * tp
+        or meta["seed"] != args.seed
+        or meta["costs"] != list(args.sft_pack_order_costs)
+        or meta["window"] != args.sft_packing_window_size
+    ):
         raise ValueError("Incompatible pack manifest")
     dp = ps.get_data_parallel_rank()
-    lengths = [row["lengths"][i] for i in row["balanced"][dp]]
-    return ShapePlan(
-        lengths, table, stage, step == 0, pp, tp, shape,
-        config=config, pp_group=ps.get_pipeline_model_parallel_group(check_initialized=False),
+    if not 0 <= dp < world or len(row["lengths"]) != size:
+        raise ValueError("Invalid pack shard or step size")
+    # Match packed_sft_cache.indices, retaining balanced PACK_DIR-only replay.
+    order = "local" if mode in ("cache", "shape") else "balanced"
+    indices = row[order][dp]
+    if (
+        len(indices) != meta["count"]
+        or any(type(i) is not int or not 0 <= i < size for i in indices)
+        or len(set(indices)) != len(indices)
+    ):
+        raise ValueError("Invalid pack indices")
+    lengths = [row["lengths"][i] for i in indices]
+    if any(type(n) is not int for n in lengths):
+        raise ValueError("Invalid pack lengths")
+    plan = ShapePlan(lengths, table, stage, step == 0, pp, tp, shape, config=config, pp_group=group)
+    # Compare the complete, ordered wire contract, not rank-specific edge queues
+    # or the local path at which each stage mounted the manifest.
+    contract = (
+        step,
+        plan.audit,
+        dp,
+        meta,
+        row.get("sha"),
+        mode,
+        indices,
+        lengths,
+        table,
+        pp,
+        tp,
+        shape,
+        str(config.pipeline_dtype),
     )
+    return plan, hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).digest()
+
+
+def begin(config, table, stage, pp, cp, tp, shape, forward_only, *, pp_group=None):
+    """Use fixed mHC overlap or agree on dynamic replay before the first shape exchange."""
+    if get_platform().platform_name() != "npu":
+        return None
+    if not getattr(config, "variable_seq_lengths", False):
+        if forward_only or not getattr(config, "overlap_p2p_comm", False):
+            return None
+        return _fixed_mhc_plan(config, table, stage, pp, tp, shape, pp_group)
+
+    if pp_group is None:
+        from megatron.core import parallel_state as ps
+
+        pp_group = ps.get_pipeline_model_parallel_group(check_initialized=False)
+    if (
+        pp_group is None
+        or isinstance(pp_group, list)
+        or pp_group.size() < 2
+        or not dist.is_initialized()
+    ):
+        return None
+
+    # Every dynamic stage participates, even without PACK_DIR. Keep all
+    # communication outside the local validation handler. Never retry it.
+    plan = digest = error = None
+    if not forward_only:
+        try:
+            plan, digest = _dynamic_plan(config, table, stage, pp, cp, tp, shape, pp_group)
+        except Exception as exc:
+            # Re-raise on every stage after publishing the failure.
+            error = exc
+
+    status = -1 if error is not None else int(plan is not None)
+    words = struct.unpack("<8i", digest or bytes(32))
+    vote = torch.tensor(
+        [status, int(forward_only), *words], dtype=torch.int32, device=get_platform().device_name()
+    )
+    votes = vote.new_empty((pp_group.size(), vote.numel()))
+    dist.all_gather_into_tensor(votes.view(-1), vote, group=pp_group)
+    proposals = votes.tolist()
+    invalid = [rank for rank, header in enumerate(proposals) if header[0] < 0]
+    if invalid:
+        raise ValueError(f"Invalid packed PP plan on stages {invalid}") from error
+    if any(header[1] != proposals[0][1] for header in proposals[1:]):
+        raise ValueError("Packed PP stages disagree on forward-only scheduling")
+    if any(header[0] == 0 for header in proposals):
+        return None
+    if any(header != proposals[0] for header in proposals[1:]):
+        raise ValueError("Packed PP plans disagree on step, audit or shape metadata")
+    return plan

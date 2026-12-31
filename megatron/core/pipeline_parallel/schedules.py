@@ -922,7 +922,9 @@ def get_pp_rank_microbatches(
 
 
 @overridable
-def build_pipeline_shape_plan(config, table, stage, pp, cp, tp, shape, forward_only):
+def build_pipeline_shape_plan(
+    config, table, stage, pp, cp, tp, shape, forward_only, *, pp_group=None
+):
     """Return an optional shape plan. Default to the standard wire protocol."""
     return None
 
@@ -1207,8 +1209,15 @@ def forward_backward_pipelining_with_interleaving(
     # Both tables are indexed with virtual_microbatch_id.
     microbatch_id_table, model_chunk_id_table = zip(*schedule_table)
     p2p_communicator.pack_plan = build_pipeline_shape_plan(
-        config, schedule_table, pipeline_parallel_rank, pipeline_parallel_size,
-        cp_group.size(), tp_group.size(), tensor_shape, forward_only
+        config,
+        schedule_table,
+        pipeline_parallel_rank,
+        pipeline_parallel_size,
+        cp_group.size(),
+        tp_group.size(),
+        tensor_shape,
+        forward_only,
+        pp_group=p2p_communicator.pp_group,
     )
 
     def get_model_chunk_id(virtual_microbatch_id, forward):
@@ -2081,8 +2090,6 @@ def forward_backward_pipelining_with_interleaving(
 
     if p2p_communicator.pack_plan is not None:
         p2p_communicator.pack_plan.finish()
-        if tp_group.rank() == 0:
-            print(f"[pack-pp] calls={p2p_communicator.pack_plan.calls} audit={p2p_communicator.pack_plan.audit}", flush=True)
         p2p_communicator.pack_plan = None
     return forward_data_store
 
