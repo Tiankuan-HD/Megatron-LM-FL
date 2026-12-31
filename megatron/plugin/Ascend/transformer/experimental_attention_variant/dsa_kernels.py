@@ -55,8 +55,49 @@ def use_fused_topk_with_reference_loss(indexer_query):
     return indexer_query.device.type == "npu"
 
 
-def prepare_absorbed_training_inputs(mla, query, key, kv_compressed):
-    """Use the K and V slices of the model's existing per-head KV up projection."""
+def _plain_kv_weight(projection):
+    """Only fold a plain, bias-free projection whose output is defined by its weight."""
+    from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+
+    # MLA has already called the module. Rebuilding K/V from a wrapper's base
+    # weight would discard adapter updates or the effects of its hooks.
+    if type(projection) not in (ColumnParallelLinear, TEColumnParallelLinear):
+        return None
+    hooks = torch.nn.modules.module
+    if (
+        projection._forward_pre_hooks
+        or projection._forward_hooks
+        or projection._backward_pre_hooks
+        or projection._backward_hooks
+        or hooks._global_forward_pre_hooks
+        or hooks._global_forward_hooks
+        or hooks._global_backward_pre_hooks
+        or hooks._global_backward_hooks
+        or projection._modules
+        or "forward" in vars(projection)
+        or "_forward_impl" in vars(projection)
+        or "_call_impl" in vars(projection)
+        or getattr(projection, "_compiled_call_impl", None) is not None
+        or getattr(projection, "layer_norm_weight", None) is not None
+        or getattr(projection, "te_quant_params", None) is not None
+        or getattr(projection, "wgrad_accumulation_and_reduce_hooks", None)
+        or getattr(projection, "gradient_accumulation_fusion", False)
+        or getattr(projection, "fuse_wgrad_accumulation", False)
+    ):
+        return None
+    # TE represents a disabled bias with an empty unregistered tensor.
+    bias = getattr(projection, "bias", None)
+    if bias is not None and (not isinstance(bias, torch.Tensor) or bias.numel() != 0):
+        return None
+    if any(name != "weight" and p is not None for name, p in projection._parameters.items()):
+        return None
+    weight = projection._parameters.get("weight")
+    return weight if type(weight) is torch.nn.Parameter else None
+
+
+def _absorption_weight(mla, query, key, kv_compressed):
+    """Check local eligibility without doing any projection or communication."""
     cfg = mla.config
     if (
         cfg.tensor_model_parallel_size != 1
@@ -73,16 +114,48 @@ def prepare_absorbed_training_inputs(mla, query, key, kv_compressed):
         or not 1 <= cfg.dsa_indexer_topk <= _MAX_ATTENTION_TOPK
         or cfg.dsa_indexer_head_dim != _INDEXER_HEAD_DIM
         or cfg.dsa_indexer_n_heads > _MAX_INDEXER_HEADS
+        or query.device.type != "npu"
+        or query.dtype != torch.bfloat16
+        or cfg.kv_lora_rank != _KV_DIM
+        or cfg.qk_pos_emb_head_dim != _ROPE_DIM
+        or query.ndim != 4
+        or query.size(2) not in _SUPPORTED_DSA_HEAD_COUNTS
+        or query.size(3) != cfg.qk_head_dim + _ROPE_DIM
+        or key.ndim != 4
+        or key.shape[:2] != query.shape[:2]
+        or key.size(2) not in (1, query.size(2))
+        or key.size(3) != query.size(3)
+        or kv_compressed.shape != (*query.shape[:2], _KV_DIM)
     ):
         return None
-    projection = mla.linear_kv_up_proj
-    # Absorption uses the normalized latent directly. A fused LayerNormLinear
-    # would apply its normalization inside the projection instead.
-    if getattr(projection, "layer_norm_weight", None) is not None:
+    weight = _plain_kv_weight(mla.linear_kv_up_proj)
+    expected = (query.size(2) * (cfg.qk_head_dim + cfg.v_head_dim), _KV_DIM)
+    if weight is None or weight.shape != expected:
         return None
-    weight = getattr(projection, "weight", None)
+    if any(t.device != query.device or t.dtype != query.dtype for t in (key, kv_compressed, weight)):
+        return None
+    return weight
+
+
+def prepare_absorbed_training_inputs(mla, query, key, kv_compressed):
+    """Use the K and V slices of the model's existing per-head KV up projection."""
+    weight = _absorption_weight(mla, query, key, kv_compressed)
+    cp = getattr(getattr(mla, "pg_collection", None), "cp", None)
+    if cp is not None and cp.size() > 1:
+        # DSAttention gathers only K after absorption, otherwise both K and V.
+        # Even ranks with a local hook must vote before either gather starts.
+        eligible = (
+            weight is not None
+            and not torch.compiler.is_compiling()
+            and not get_platform().is_current_stream_capturing()
+        )
+        vote = query.new_full((1,), int(eligible), dtype=torch.int32)
+        torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=cp)
+        if not eligible or not vote.item():
+            return None
     if weight is None:
         return None
+    cfg = mla.config
     return _dsa_prepare_absorbed_inputs(
         query,
         key,
@@ -395,17 +468,6 @@ def _dsa_prepare_absorbed_inputs(
     query, key, kv_compressed, weight, qk_head_dim, v_head_dim, rope_dim, kv_lora_rank
 ):
     """Fold the K projection into Q and return the per-head V projection."""
-    if (
-        query.device.type != "npu"
-        or query.dtype != torch.bfloat16
-        or kv_lora_rank != _KV_DIM
-        or rope_dim != _ROPE_DIM
-        or query.size(2) not in _SUPPORTED_DSA_HEAD_COUNTS
-    ):
-        return None
-    expected_shape = (query.size(2) * (qk_head_dim + v_head_dim), kv_lora_rank)
-    if weight.shape != expected_shape or weight.dtype != query.dtype:
-        return None
     weights = weight.view(query.size(2), qk_head_dim + v_head_dim, kv_lora_rank)
     wk, wv = weights.split((qk_head_dim, v_head_dim), dim=1)
     q_content, q_rope = query.split((qk_head_dim, rope_dim), dim=-1)

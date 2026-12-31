@@ -134,13 +134,15 @@ def _doc_indices(starts, lengths, width, capacity):
 
 @torch.no_grad()
 def indexer_topk(
-    q, k, weights, document_layout, max_keys, topk, scale, *, return_scores=False, cp_group=None
+    q, k, weights, document_layout, max_keys, topk, scale, *, return_scores=False, exchange=None
 ):
     """Return document-relative indices and optional scores for sparse KL clipping."""
     lengths = document_layout.lengths
-    if _use_native(q.device, document_layout):
+    # An agreed exchange is binding. Local native/capture checks must not
+    # divert one peer to the eager path after its partner committed to P2P.
+    if exchange is not None or _use_native(q.device, document_layout):
         result = _native_packed_csa_indexer(
-            q, k, weights, topk, scale, document_layout, return_scores, cp_group
+            q, k, weights, topk, scale, document_layout, return_scores, exchange
         )
         if result is not None:
             selected, scores = result
@@ -313,27 +315,34 @@ def _swap_query_tails(group, peer, *tensors):
     for output, source in zip(outputs, tensors):
         output[:split].copy_(source[:split])
     for request in requests:
-        request.wait()
+        if request.wait() is False:
+            raise RuntimeError("CP query-tail transfer failed")
     return outputs
 
 
-def _native_packed_csa_indexer(q, k, weights, topk, scale, layout, return_scores, cp_group):
+def _supports_indexer(q, k, weights, ratio, topk):
+    return (
+        not is_stream_capturing()
+        and 1 <= ratio <= 128
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.ndim == 3
+        and q.size(-1) == 128
+        and 1 <= q.size(1) <= 64
+        and weights.dtype in (q.dtype, torch.float32)
+        and weights.device == q.device
+        and k.dtype == q.dtype
+        and k.device == q.device
+        and (1 <= topk <= 2048 or topk in (3072, 4096, 5120, 6144, 7168, 8192))
+    )
+
+
+def _native_packed_csa_indexer(q, k, weights, topk, scale, layout, return_scores, exchange):
     ratio = layout.ratio
-    if (
-        is_stream_capturing()
-        or not 1 <= ratio <= 128
-        or q.dtype not in (torch.bfloat16, torch.float16)
-        or q.shape[-1] != 128
-        or q.shape[1] > 64
-        or weights.dtype not in (q.dtype, torch.float32)
-        or k.dtype != q.dtype
-        or k.device != q.device
-        or not (1 <= topk <= 2048 or topk in (3072, 4096, 5120, 6144, 7168, 8192))
-    ):
+    if exchange is None and not _supports_indexer(q, k, weights, ratio, topk):
         return None
     scaled = (weights.float() * scale).to(weights.dtype)
-    if layout.exchange is not None:
-        peer, spans = layout.exchange
+    if exchange is not None:
+        cp_group, peer, spans = exchange
         q, scaled = _swap_query_tails(cp_group, peer, q, scaled)
         ids, scores = _batched_packed_indexer(q, k, scaled, topk, layout, spans, return_scores)
         if return_scores:

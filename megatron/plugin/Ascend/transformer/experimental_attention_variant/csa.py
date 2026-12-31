@@ -81,15 +81,10 @@ def validate_packed_backend(config, device, attention):
     )
 
 
-def _agree_gather(cp, layout, k, kv):
-    """Decide whether the CP group can share a layout and a single K/KV gather.
-
-    Every indexer rank joins, including ranks without a usable layout. A
-    missing KV means this rank wants to launch K before projecting KV. The
-    original two gathers already require equal shapes and dtypes across ranks.
-    """
+def _agree_gather(cp, layout, k, kv, defer, exchange, projected, topk):
+    """Use one CP vote for the gathers, backward order and each mirrored P2P pair."""
     if cp.size() == 1:
-        return layout, False
+        return layout, False, False, None
     compatible = (
         kv is not None
         and k.ndim == kv.ndim == 2
@@ -99,14 +94,65 @@ def _agree_gather(cp, layout, k, kv):
         and k.device == kv.device
         and k.dtype == kv.dtype
     )
-    # 0 = no cached layout, 1 = separate gathers, 2 = paired gather.
-    # A rank without a layout (including capture) always votes zero and
-    # already knows the minimum, so it never has to read a device scalar.
+    # 0 = no layout, 1 = separate gathers, 2 = paired gather. A capturing
+    # rank votes zero and already knows the outcome without a host read.
     mode = 0 if layout is None else 1 + int(compatible)
-    vote = k.new_full((1,), mode, dtype=torch.int32)
+    rank = cp.rank()
+    peer = cp.size() - 1 - rank
+    # Only the owner writes its slot. Different pairs can have different
+    # savings, and the middle rank of an odd group has no exchange partner.
+    empty = [torch.iinfo(torch.int32).max] * 9
+    headers = [empty] * cp.size()
+    if mode and exchange is not None and exchange[0] == peer and peer != rank:
+        from . import packed_sparse_attention as kernels
+
+        q, weights = projected
+        if (
+            kernels._supports_indexer(q, k, weights, layout.ratio, topk)
+            and q.size(0) == layout.rows
+            and weights.shape == q.shape[:2]
+            and k.ndim == 2
+            and k.size(1) == q.size(-1)
+            and kernels._use_native(q.device, layout)
+        ):
+            # Messages contain Q, weights, then IDs and optional FP32 scores.
+            # Width 128 is guaranteed by the shared native predicate.
+            headers[rank] = [
+                layout.rows,
+                q.size(1),
+                layout.ratio,
+                topk,
+                int(q.dtype == torch.float16),
+                int(weights.dtype == torch.float32),
+                int(defer),
+                *exchange[2],
+            ]
+    if mode:
+        # MIN over a value and its negative gives both extrema in the same
+        # collective. Passes are no-grad (0), ordinary (1) or deferred (2).
+        backward = 1 + int(defer) if torch.is_grad_enabled() else 0
+        fields = [mode, backward, -backward]
+        for header in headers:
+            fields.extend(header)
+        # Enqueue the header copy on the same stream as the existing MIN.
+        vote = torch.tensor(fields, dtype=torch.int32, device="cpu").to(k.device, non_blocking=True)
+    else:
+        vote = k.new_zeros(3 + cp.size() * len(empty), dtype=torch.int32)
     dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=cp)
-    agreed = vote.item() if mode else 0
-    return (layout if agreed else None), agreed == 2
+    if not mode:
+        return None, False, False, None
+    agreed, min_backward, neg_max_backward, *offers = vote.tolist()
+    if not agreed:
+        return None, False, False, None
+    if min_backward == 0 and neg_max_backward < 0:
+        raise RuntimeError("CP ranks disagree on gradient mode before the indexer gather")
+    # Mixed deferred and ordinary requests keep both independent gather edges.
+    pair = agreed == 2 and min_backward == -neg_max_backward
+    start = peer * len(empty)
+    accepted = None
+    if headers[rank] != empty and headers[rank] == offers[start : start + len(empty)]:
+        accepted = cp, peer, exchange[1]
+    return layout, pair, min_backward == 2, accepted
 
 
 def _wait_pair(handle, k_width):
@@ -142,8 +188,7 @@ def overlap_transform_thd(
     return torch.cat((previous, right), dim=1)
 
 
-def _project_indexer(indexer, x, qr, cu, start, max_len, config):
-    q, weights = indexer.project_packed_queries(x.detach(), qr.detach())
+def _rotate_indexer_query(indexer, q, cu, start, max_len, config):
     pos = indexer.qk_pos_emb_head_dim
     nope = indexer.index_head_dim - pos
     if config.apply_rope_fusion:
@@ -155,7 +200,7 @@ def _project_indexer(indexer, x, qr, cu, start, max_len, config):
         rope = indexer.rotary_pos_emb(max_len, packed_seq=True)
         freqs = rope[0] if isinstance(rope, tuple) else rope
         q = cp_utils.apply_thd_cp_local_rope_unfused(q, freqs, nope, pos, cu, start, config)
-    return rotate_activation(q), weights
+    return rotate_activation(q)
 
 
 def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed_seq_params):
@@ -219,13 +264,27 @@ def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed
                 raise RuntimeError("DSv4 THD CP indexer expects bsz=1.")
             with _profile("dsv4_cp_indexer_k_compressor"):
                 k_local = indexer.compressor.forward_packed(compact.detach(), cu, **meta).squeeze(1)
-            # Only the no-grad checkpoint pass and deferred-gradient path
-            # can pair the gathers. Preserve early K launch on the other paths.
+            # Project Q early only for a potential exchange. Other ranks keep
+            # their original projection overlap with the asynchronous gathers.
             sparse_training = cp_size > 1 and self.training and sparse and coeff > 0
+            defer = sparse_training and torch.is_grad_enabled()
+            topk_width = int(indexer.index_topk)
+            exchange = projected = None
             if sparse_training and layout is not None:
                 kv_local = project_kv()
-            layout, pair = _agree_gather(cp, layout, k_local, kv_local)
-            overlap = sparse_training and layout is not None and torch.is_grad_enabled()
+            if (
+                layout is not None
+                and cp_size > 1
+                and mapping.numel()
+                and 0 < topk_width < max_len // ratio
+            ):
+                exchange = layout.indexer_exchange(cu, compressed, topk_width)
+                if exchange is not None:
+                    with _profile("dsv4_cp_indexer_q_weights"):
+                        projected = indexer.project_packed_queries(x.detach(), qr.detach())
+            layout, pair, overlap, exchange = _agree_gather(
+                cp, layout, k_local, kv_local, defer, exchange, projected, topk_width
+            )
             with _profile("dsv4_cp_indexer_k_all_gather_launch"):
                 if overlap:
                     k_edge, k_state = defer_reduce_scatter_wait(
@@ -252,8 +311,14 @@ def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed
                 kv_handle = async_gather_from_sequence_parallel_region(kv_local, group=cp)
 
         if indexer is not None:
+            # Both rotations preserve shape and dtype. Keep them overlapped
+            # with the async gather even when Q was needed for agreement.
             with _profile("dsv4_cp_indexer_q_weights"):
-                iq, weights = _project_indexer(indexer, x, qr, cu, start, max_len, self.config)
+                if projected is None:
+                    projected = indexer.project_packed_queries(x.detach(), qr.detach())
+                iq, weights = projected
+                iq = _rotate_indexer_query(indexer, iq, cu, start, max_len, self.config)
+                del projected
             with _profile("dsv4_cp_indexer_k_all_gather_wait"):
                 if pair:
                     ik, compressed_kv = _wait_pair(pair_handle, k_local.size(1))
@@ -278,6 +343,7 @@ def forward_packed(self, query, key, x, qr, boundary_hidden, boundary_kv, packed
                     ratio,
                     max_len,
                     return_scores=training and coeff > 0 and sparse and layout is not None,
+                    exchange=exchange,
                 )
         if not pair:
             with _profile("dsv4_cp_attention_kv_all_gather_wait"):

@@ -709,11 +709,134 @@ def test_ascend_packed_cp_matches_reference(monkeypatch, cp_size, ratio, sparse,
         Utils.destroy_model_parallel()
 
 
+def test_indexer_exchange_cache_tracks_topk_and_metadata():
+    cu = torch.tensor([0, 8192], dtype=torch.int32, device="cpu")
+    compressed = cu // 4
+    layout = layouts._PackedLayout(cu, None, (0, None), 0, 4096, 2, 128, 128, 4)
+    with patch.object(layout, "_plan_exchange", wraps=layout._plan_exchange) as plan:
+        assert layout.indexer_exchange(cu, compressed, 512) is None
+        assert layout.indexer_exchange(cu, compressed, 512) is None
+        assert plan.call_count == 1
+        assert layout.indexer_exchange(cu, compressed, 128)[0] == 1
+        assert layout.indexer_exchange(cu, compressed, 128)[0] == 1
+        assert layout.indexer_exchange(cu, compressed, 512) is None
+        assert plan.call_count == 1  # A different Top-K needs no additional device read.
+        compressed[-1] -= 1
+        assert layout.indexer_exchange(cu, compressed, 128) is None
+        assert layout.indexer_exchange(cu, cu // 4, 128)[0] == 1
+        assert plan.call_count == 3
+
+
+def test_indexer_ranges_do_not_reuse_a_previous_exchange():
+    q = torch.empty(8, 1, 128, dtype=torch.bfloat16, device="cpu")
+    cu = torch.tensor([0, 16], dtype=torch.int32, device="cpu")
+    layout = layouts._PackedLayout(cu, None, (0, None), 0, 8, 2, 128, 128, 4)
+    indexer = SimpleNamespace(index_topk=1, softmax_scale=1.0)
+    args = indexer, q, q[:4, 0], q[..., 0], layout, cu, cu // 4, 0, 4, 16
+    exchange = (object(), 1, [])
+    with patch.object(packed, "indexer_topk", return_value=(None, None)) as topk:
+        _, first, _ = layouts.select_indexer_topk(*args, return_scores=False, exchange=exchange)
+        _, second, _ = layouts.select_indexer_topk(*args, return_scores=True, exchange=None)
+    assert first is second is layout.indexer
+    assert [call.kwargs["exchange"] for call in topk.call_args_list] == [exchange, None]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "both",
+        "one",
+        "capture",
+        "dtype",
+        "topk",
+        "scores",
+        "missing",
+        "separate",
+        "boundaries",
+        "grad_mode",
+    ],
+)
+def test_cp_indexer_vote_matches_only_compatible_peers(monkeypatch, case):
+    """Simulate five ranks including an unpaired center and an independent second pair."""
+    size = 5
+    votes = []
+    k = torch.zeros(2, 128, dtype=torch.bfloat16, device="cpu")
+    q = k.view(2, 1, 128)
+    weights = q[..., 0]
+    monkeypatch.setattr(packed, "_use_native", lambda *args: True)
+
+    def run(rank, reduce):
+        group = SimpleNamespace(size=lambda: size, rank=lambda: rank)
+        peer = size - 1 - rank
+        layout = SimpleNamespace(rows=2, ratio=4)
+        exchange = (peer, [], (12, 34)) if rank != peer else None
+        kv, w, topk, defer = k, weights, 128, True
+        if rank == 0:
+            if case == "one":
+                exchange = None
+            elif case == "missing":
+                layout = exchange = None
+            elif case == "separate":
+                kv = k.float()
+            elif case == "boundaries":
+                exchange = (peer, [], (12, 35))
+            elif case == "dtype":
+                w = weights.float()
+            elif case == "topk":
+                topk = 64
+            elif case in ("scores", "grad_mode"):
+                defer = False
+        with (
+            torch.set_grad_enabled(not (rank == 0 and case == "grad_mode")),
+            patch.object(csa.dist, "all_reduce", side_effect=reduce) as vote,
+            patch.object(
+                packed, "is_stream_capturing", return_value=rank == 0 and case == "capture"
+            ),
+        ):
+            result = csa._agree_gather(group, layout, k, kv, defer, exchange, (q, w), topk)
+            assert vote.call_count == 1
+            assert vote.call_args.kwargs == {"op": csa.dist.ReduceOp.MIN, "group": group}
+        return result
+
+    for rank in range(size):
+        run(rank, lambda vote, **kw: votes.append(vote))
+    minimum = torch.stack(votes).amin(dim=0)
+    for rank in range(size):
+        if case == "grad_mode":
+            with pytest.raises(RuntimeError, match="gradient mode"):
+                run(rank, lambda vote, **kw: vote.copy_(minimum))
+            continue
+        layout, pair, overlap, exchange = run(rank, lambda vote, **kw: vote.copy_(minimum))
+        assert (layout is None) == (case == "missing")
+        assert pair == (case not in ("missing", "separate", "scores"))
+        assert overlap == (case not in ("missing", "scores"))
+        accepted = rank in (1, 3) and case != "missing"
+        accepted |= rank in (0, 4) and case in ("both", "separate")
+        assert (exchange is not None) == accepted
+        if accepted:
+            assert exchange[0].rank() == rank and exchange[1] == size - 1 - rank
+
+
+def test_cp_indexer_committed_exchange_does_not_recheck_or_retry():
+    q = torch.ones(2, 1, 128, device="cpu", dtype=torch.bfloat16)
+    cu = torch.tensor([0, 2], dtype=torch.int32, device="cpu")
+    ranges = layouts.IndexerLayout(cu, cu, None, 2, 1)
+    with (
+        patch.object(packed, "_use_native", side_effect=AssertionError),
+        patch.object(packed, "is_stream_capturing", side_effect=AssertionError),
+        patch.object(
+            packed, "_swap_query_tails", side_effect=RuntimeError("transport failed")
+        ) as swap,
+        patch.object(packed, "_tiles", side_effect=AssertionError),
+        pytest.raises(RuntimeError, match="transport failed"),
+    ):
+        packed.indexer_topk(q, q[:, 0], q[..., 0], ranges, 2, 1, 1.0, exchange=(object(), 1, []))
+    assert swap.call_count == 1
+
+
 @requires_npu
 def test_ascend_packed_cp_indexer_exchange(monkeypatch):
     """Exchange queries across a CP cut and restore local Top-K IDs and scores."""
-    from dataclasses import replace
-
     import torch.distributed as dist
 
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -744,11 +867,23 @@ def test_ascend_packed_cp_indexer_exchange(monkeypatch):
         dist.broadcast(k, src=dist.get_global_rank(group, 0), group=group)
         args = cp_utils.build_cp_indexer_layout(cu, compressed, start, rows, k.size(0))
         local = layouts.IndexerLayout(*args, rows, ratio)
-        balanced = replace(local, exchange=exchange)
         for save in (False, True):
             options = dict(max_keys=k.size(0), topk=topk, scale=1.0, return_scores=save)
             expected, ref = packed.indexer_topk(q, k, weights, local, **options)
-            actual, scores = packed.indexer_topk(q, k, weights, balanced, cp_group=group, **options)
+            with (
+                patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce,
+                patch.object(packed, "_swap_query_tails", wraps=packed._swap_query_tails) as swap,
+            ):
+                _, pair, overlap, agreed = csa._agree_gather(
+                    group, layout, k, k, save, exchange, (q, weights), topk
+                )
+                assert pair and overlap == save and agreed is not None
+                actual, scores = packed.indexer_topk(
+                    q, k, weights, local, exchange=agreed, **options
+                )
+                assert reduce.call_count == 1 and reduce.call_args.kwargs["group"] is group
+                assert swap.call_count == 2
+                assert all(call.args[0] is group for call in swap.call_args_list)
             assert torch.equal(expected, actual)
             if save:
                 assert torch.equal(ref[expected >= 0], scores[actual >= 0])

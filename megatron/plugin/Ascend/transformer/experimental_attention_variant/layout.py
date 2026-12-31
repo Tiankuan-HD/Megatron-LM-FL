@@ -3,6 +3,8 @@
 
 """Pack-local Ascend metadata. Never retain activations, loss edges or per-layer Top-K."""
 
+import hashlib
+import struct
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 
@@ -26,7 +28,6 @@ class IndexerLayout:
     offsets: torch.Tensor | None
     rows: int
     ratio: int
-    exchange: tuple | None = None
     descriptors: dict = field(default_factory=dict, init=False, compare=False, repr=False)
 
     @cached_property
@@ -211,6 +212,7 @@ class _PackedLayout:
         self._slices = None
         self.starts = self.limits = None
         self.indexer = None
+        self._exchange = None
 
     @cached_property
     def compressor(self):
@@ -254,6 +256,26 @@ class _PackedLayout:
         peer = self.cp_size - 1 - rank
         if peer == rank:
             return None
+        # Cache the geometry only. A peer may decline the exchange on any call,
+        # and another layer sharing this pack can have a different Top-K.
+        if self.versions is None:
+            geometry = self._plan_exchange(cu, compressed, rank, peer)
+        else:
+            key = (cu._version, compressed._version)
+            hit = self._exchange
+            if hit is None or hit[0] != key or hit[1] is not cu or hit[2] is not compressed:
+                self._exchange = (
+                    key,
+                    cu,
+                    compressed,
+                    self._plan_exchange(cu, compressed, rank, peer),
+                )
+            geometry = self._exchange[3]
+        if geometry is None or geometry[0] <= 2 * topk:
+            return None
+        return peer, geometry[1], geometry[2]
+
+    def _plan_exchange(self, cu, compressed, rank, peer):
         boundaries = torch.stack((cu, compressed), dim=1).tolist()
         documents = list(zip(boundaries, boundaries[1:]))
         if any((end - start) // self.ratio > ke - ks for (start, ks), (end, ke) in documents):
@@ -282,9 +304,10 @@ class _PackedLayout:
         # Two transfers pay off only for sufficiently skewed prefixes. Both peers
         # estimate the same saving in compressed keys per query from the global pack.
         saved_per_query = (before - after) / (2 * self.ratio * self.rows)
-        if saved_per_query <= 2 * topk:
-            return None
-        return peer, front + other_back
+        # Compare global boundaries, not the different local halves. They are
+        # already on the host, and this signature is cached with the spans.
+        signature = hashlib.blake2b(repr(boundaries).encode(), digest_size=8).digest()
+        return saved_per_query, front + other_back, struct.unpack("<ii", signature)
 
     def _prepare_spans(self, cu, real, compressed, has_topk, mapping=None, capacity=None):
         lengths = (cu if real is None else real).diff()
@@ -372,7 +395,19 @@ class _PackedLayout:
 
 
 def select_indexer_topk(
-    indexer, q, k, weights, layout, cu, compressed, start, ratio, max_len, *, return_scores
+    indexer,
+    q,
+    k,
+    weights,
+    layout,
+    cu,
+    compressed,
+    start,
+    ratio,
+    max_len,
+    *,
+    return_scores,
+    exchange=None,
 ):
     """Select keys with the causal ranges for this pack and CP shard."""
     topk = int(indexer.index_topk)
@@ -383,10 +418,7 @@ def select_indexer_topk(
     ranges = layout.indexer if layout is not None else None
     if ranges is None:
         args = cp_utils.build_cp_indexer_layout(cu, compressed, start, q.size(0), k.size(0))
-        exchange = None
-        if layout is not None and layout.cp_size > 1 and max_len // ratio > topk:
-            exchange = layout.indexer_exchange(cu, compressed, topk)
-        ranges = IndexerLayout(*args, q.size(0), ratio, exchange)
+        ranges = IndexerLayout(*args, q.size(0), ratio)
         if layout is not None:
             layout.indexer = ranges
     if max_len < ratio:
@@ -400,7 +432,7 @@ def select_indexer_topk(
         topk,
         indexer.softmax_scale,
         return_scores=return_scores,
-        cp_group=indexer.pg_collection.cp if ranges.exchange is not None else None,
+        exchange=exchange,
     )
     return indices, ranges, scores
 
