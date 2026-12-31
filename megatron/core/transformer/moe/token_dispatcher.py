@@ -438,6 +438,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         # Token drop and padding.
         # Drop and pad the input to capacity.
         self.drop_and_pad = self.config.moe_pad_expert_input_to_capacity
+        self._permutation_metadata = None
+        self._unfused_permutation = False
         if self.drop_and_pad:
             assert self.config.moe_expert_capacity_factor is not None
             self.moe_expert_capacity_factor = self.config.moe_expert_capacity_factor
@@ -500,6 +502,12 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.cudagraph_attrs.append('shared_experts.gate_score')
         self.cudagraph_attrs.append('shared_experts.cached_fc1_input')
 
+    def set_permutation_metadata(
+        self, routing_map: torch.Tensor, num_out_tokens: Optional[int], *, unfused: bool
+    ) -> None:
+        """Provide an optional row count and permutation choice for this mask only."""
+        self._permutation_metadata = (routing_map, num_out_tokens, unfused)
+
     def preprocess(self, routing_map: torch.Tensor) -> torch.Tensor:
         """
         Preprocesses the token routing map for All-to-All communication and token permutation.
@@ -516,6 +524,11 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         Returns:
             A tensor with the number of tokens for each local expert.
         """
+        metadata, self._permutation_metadata = self._permutation_metadata, None
+        self._unfused_permutation = False
+        num_out_tokens = None
+        if metadata is not None and metadata[0] is routing_map:
+            _, num_out_tokens, self._unfused_permutation = metadata
         if self.drop_and_pad:
             # Drop and pad the input to capacity.
             num_tokens = routing_map.size(0) * self.config.moe_router_topk
@@ -552,6 +565,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             # Need to sync output size GPU->CPU before allocating output buffer
             self.num_out_tokens = num_local_tokens_per_expert.sum()
             self._maybe_update_cuda_sync_point("before_permutation_1")
+        elif num_out_tokens is not None:
+            self.num_out_tokens = num_out_tokens
         else:
             # For dropless training, output size is static (num_tokens * topk)
             # No explicit sync needed
@@ -675,7 +690,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.routing_map,
             probs=probs,
             num_out_tokens=self.num_out_tokens,
-            fused=self.config.moe_permute_fusion,
+            fused=self.config.moe_permute_fusion and not self._unfused_permutation,
             drop_and_pad=self.drop_and_pad,
         )
         return permutated_local_input_tokens, permuted_probs
@@ -894,7 +909,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.reversed_local_input_permutation_mapping,
             restore_shape=self.hidden_shape_before_permute,
             routing_map=self.routing_map,
-            fused=self.config.moe_permute_fusion,
+            fused=self.config.moe_permute_fusion and not self._unfused_permutation,
             drop_and_pad=self.drop_and_pad,
         )
 

@@ -15,8 +15,10 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.moe.moe_utils import get_capacity
 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 from megatron.core.utils import ensure_params_ready
+from megatron.plugin.platform import get_platform
 
 _LOG = logging.getLogger(__name__)
 PROTOCOL_VERSION = 3
@@ -46,6 +48,8 @@ class _Decision:
 
     reason: str
     plain_backward_safe: bool
+    num_out_tokens: int | None = None
+    unfused_permutation: bool = False
 
 
 def mc2_switch() -> int:
@@ -275,6 +279,7 @@ def _local_moe_probe(layer, x):
         from transformer_engine.pytorch import ops
         from transformer_engine.pytorch.ep import (
             EpBuffer,
+            EpConfig,
             MoeOverlapUnsupported,
             moe_preflight_exchange,
             query_moe_capabilities,
@@ -285,6 +290,7 @@ def _local_moe_probe(layer, x):
             callable(op)
             for op in (
                 EpBuffer.from_config,
+                EpConfig,
                 moe_preflight_exchange,
                 query_moe_capabilities,
                 reject_moe_preflight,
@@ -309,28 +315,12 @@ def _gather_votes(group, record):
     return votes.view(group.size(), -1).cpu()
 
 
-def _vote_device(group, preferred):
+def _vote_device(group):
     """Use the EP backend device even when this rank's local input is malformed."""
-    try:
-        backend = str(dist.get_backend(group)).lower()
-    except (AttributeError, RuntimeError, ValueError):
-        backend = ""
-    if "hccl" in backend or "flagcx" in backend:
-        try:
-            return torch.device("npu", torch.npu.current_device())
-        except (AttributeError, RuntimeError):
-            if preferred.type == "npu":
-                return preferred
-            raise RuntimeError("Cannot obtain the EP device for a MoE agreement vote")
-    if "nccl" in backend:
-        return (
-            preferred
-            if preferred.type == "cuda"
-            else torch.device("cuda", torch.cuda.current_device())
-        )
-    if "gloo" in backend:
+    if dist.get_backend(group) == "gloo":
         return torch.device("cpu")
-    return preferred
+    platform = get_platform()
+    return platform.device(platform.current_device())
 
 
 def _valid_routing_layout(config, x, probs, routing_map):
@@ -360,9 +350,6 @@ def _backward_participation(layer, x, probs):
     dp = isinstance(probs, torch.Tensor) and probs.requires_grad
     if layer.config.moe_latent_size:
         dx = dx or any(p.requires_grad for p in layer.fc1_latent_proj.parameters())
-    if layer.config.moe_permute_fusion:
-        # Joint permutation has two differentiable outputs if either input needs grad.
-        dx = dp = dx or dp
     any_grad = dx or dp or any(p.requires_grad for p in layer.experts.parameters())
     return tuple(map(int, (any_grad, dx, dp)))
 
@@ -372,15 +359,52 @@ def _float_bits(value):
     return struct.unpack("!q", struct.pack("!d", value or 0.0))[0]
 
 
+def _route_checks(config, is_hash, probs, routing_map, capacity):
+    """Launch the three route checks before probing TE. Read them only in the EP vote."""
+    missing = None
+    if config.moe_pad_expert_input_to_capacity:
+        # The ordinary dispatcher uses equal splits without gathering counts.
+        counts = routing_map.sum(dim=0, dtype=torch.int32)
+        valid = (counts == capacity).all()
+    else:
+        k = config.moe_router_topk
+        rows = routing_map.sum(dim=1, dtype=torch.int32)
+        if is_hash or config.moe_expert_capacity_factor is not None:
+            valid = (rows <= k).all()
+            if config.moe_permute_fusion and rows.numel():
+                valid = valid & rows.any()
+            # Repeated hash IDs collapse into one boolean slot. With rows <= K,
+            # the local deficit also tells every peer whether MC2 must decline.
+            missing = (k - rows).sum()
+        else:
+            valid = (rows == k).all()
+
+    zero = None
+    if (
+        config.moe_permute_fusion
+        and not config.moe_router_padding_for_quantization
+        and torch.is_grad_enabled()
+        and probs.requires_grad
+    ):
+        # Fused permutation clears zero-weight inputs needed for dP. The capacity
+        # mask cannot distinguish padding from a selected weight rounded to zero.
+        zero = (routing_map & (probs == 0)).any()
+    return valid, missing, zero
+
+
 def _local_moe_vote(layer, x, probs, routing_map):
     """Build a fixed-width vote even on ranks that cannot construct the TE sequence."""
     dispatcher, config = layer.token_dispatcher, layer.config
     group = dispatcher.ep_group
-    switch, version = mc2_switch(), te_protocol()
+    switch = mc2_switch()
+    version = te_protocol() if switch == 1 else 0
     valid = _valid_routing_layout(config, x, probs, routing_map)
-    vote_device = _vote_device(group, getattr(x, "device", torch.device("cpu")))
+    vote_device = _vote_device(group)
     start = group.rank() * dispatcher.num_local_experts
     k = config.moe_router_topk
+    factor = config.moe_expert_capacity_factor
+    padded = config.moe_pad_expert_input_to_capacity
+    is_hash = getattr(dispatcher, "is_hash_layer", False)
     valid = (
         valid
         and x.device == vote_device
@@ -390,13 +414,28 @@ def _local_moe_vote(layer, x, probs, routing_map):
         and list(dispatcher.local_expert_indices)
         == list(range(start, start + dispatcher.num_local_experts))
         and 0 < k <= config.num_moe_experts
+        and dispatcher.num_experts == config.num_moe_experts
+        and dispatcher.config.moe_router_topk == k
+        and dispatcher.config.moe_permute_fusion == config.moe_permute_fusion
+        and dispatcher.config.moe_expert_capacity_factor == factor
+        and dispatcher.config.moe_router_padding_for_quantization
+        == config.moe_router_padding_for_quantization
+        and dispatcher.drop_and_pad == dispatcher.config.moe_pad_expert_input_to_capacity == padded
+        and (not padded or (factor is not None and dispatcher.moe_expert_capacity_factor == factor))
     )
+    # Uneven token counts are legal. Only fixed-capacity dispatch requires
+    # the same per-peer split on every rank.
+    capacity = 0
+    if valid:
+        if padded:
+            capacity = get_capacity(routing_map.size(0) * k, config.num_moe_experts, factor)
+        checks = _route_checks(config, is_hash, probs, routing_map, capacity)
+    else:
+        checks = (torch.tensor(False, device=vote_device), None, None)
     candidate = (
         valid and switch == 1 and version == PROTOCOL_VERSION and probs.dtype == torch.float32
     )
     reason = _local_moe_probe(layer, x) if candidate else ""
-    # No local token count, rank, storage address or individual weight's trainability
-    # belongs to the common model contract.
     backward = _backward_participation(layer, x, probs)
     common = [
         PROTOCOL_VERSION,
@@ -412,7 +451,7 @@ def _local_moe_vote(layer, x, probs, routing_map):
         dispatcher.tp_size,
         _ROUTING_DTYPES.index(x.dtype) if valid else -1,
         _ROUTING_DTYPES.index(probs.dtype) if valid else -1,
-        int(dispatcher.is_hash_layer),
+        int(is_hash),
         int(config.gated_linear_unit),
         int(config.activation_func_clamp_value is not None),
         _float_bits(config.activation_func_clamp_value),
@@ -439,61 +478,62 @@ def _local_moe_vote(layer, x, probs, routing_map):
         int(config.delay_wgrad_compute),
         int(layer.moe_layer_recompute),
         _float_bits(config.glu_linear_offset),
+        _float_bits(factor),
+        _float_bits(config.moe_expert_rank_capacity_factor),
+        capacity,
     ]
     # Keep route checks on device until the one metadata copy. Counts whose
     # length depends on E may only be gathered after this agreement.
     eligible = candidate and not reason
-    fields = [*common, *_reason_fields(reason), switch, *backward, int(eligible), int(valid), 0]
-    return eligible, fields, vote_device
+    fields = [*common, *_reason_fields(reason), switch, *backward, int(eligible)]
+    return eligible, fields, checks
 
 
-def _agree_moe_mode(layer, x, probs, routing_map, fields, vote_device, te_fields=()):
+def _agree_moe_mode(layer, probs, fields, checks, te_fields=()):
     """Gather both contracts before any variable-width exchange or routed payload."""
-    dispatcher, config = layer.token_dispatcher, layer.config
-    k = config.moe_router_topk
-    width = len(fields) + len(te_fields)
+    mg_width = len(fields) + len(checks)
+    width = mg_width + len(te_fields)
     if width > _VOTE_WIDTH:
         raise RuntimeError("MoE agreement record exceeds protocol width")
-    record = torch.tensor(
-        [*fields, *te_fields] + [0] * (_VOTE_WIDTH - width), dtype=torch.int64, device="cpu"
-    ).to(vote_device, non_blocking=True)
-    vote = record[: len(fields)]
-    if fields[-2]:  # Locally valid routing layout.
-        rows = routing_map.sum(dim=1, dtype=torch.int32)
-        dropping = config.moe_expert_capacity_factor is not None
-        padded = config.moe_pad_expert_input_to_capacity
-        if not (dropping or padded or dispatcher.is_hash_layer):
-            vote[-2] = (rows == k).all()
-        else:
-            short = (rows < k).any()
-            if not padded:
-                vote[-2] = (rows <= k).all()
-                if config.moe_permute_fusion and x.numel():
-                    vote[-2] = vote[-2].bool() & routing_map.any()
-            if not dropping and not dispatcher.is_hash_layer:
-                vote[-2] = vote[-2].bool() & ~short
-            vote[-1] = short
-    votes = _gather_votes(dispatcher.ep_group, record)
-    decision = _decide_moe_mode(layer, probs, votes[:, : len(fields)])
-    return decision, votes[:, len(fields) : width]
+    # Pageable H2D may wait for the router before the EP vote. The pinned
+    # allocation belongs to this invocation and is tracked by the async copy.
+    device = checks[0].device
+    header = torch.tensor(
+        [*fields, 0, 0, 0, *te_fields] + [0] * (_VOTE_WIDTH - width),
+        dtype=torch.int64,
+        device="cpu",
+        pin_memory=device.type == "npu",
+    )
+    record = header.to(device, non_blocking=True)
+    for index, value in enumerate(checks, start=len(fields)):
+        if value is not None:
+            record[index] = value
+    votes = _gather_votes(layer.token_dispatcher.ep_group, record)
+    decision = _decide_moe_mode(layer, probs, votes[:, :mg_width])
+    return decision, votes[:, mg_width:width]
 
 
 def _decide_moe_mode(layer, probs, votes) -> _Decision:
     """On a Megatron refusal all ranks skip the TE part of the same vote."""
+    # Even a unanimous opt-out is per forward. A later layer or recomputation
+    # can change the two ordinary backward edges independently on one peer.
+    if torch.equal(votes, votes[:1].expand_as(votes)):
+        switch, _, _, _, eligible, valid, short, zero = votes[0, -8:].tolist()
+        if valid and switch == 0 and not (short or zero):
+            return _Decision("disabled", True)
+        if valid and switch == 1 and eligible and not short:
+            return _Decision("", True, unfused_permutation=bool(zero))
     reasons_width = _REASON.size // 8
     shared, reasons, switches, grads, eligible, routes = votes.split(
-        [votes.size(1) - reasons_width - 7, reasons_width, 1, 3, 1, 2], dim=1
+        [votes.size(1) - reasons_width - 8, reasons_width, 1, 3, 1, 3], dim=1
     )
-    # Fast path for identical, locally eligible votes with exactly K routes.
-    if (
-        eligible[0, 0]
-        and routes[0, 0]
-        and not routes[0, 1]
-        and torch.equal(votes, votes[:1].expand_as(votes))
-    ):
-        return _Decision("", True)
     check_switch(switches)
-    if not routes[:, 0].all() or not (shared == shared[0]).all():
+    # The optional TE version is a capability, independent of the Core contract.
+    if (
+        not routes[:, 0].all()
+        or not (shared[:, 0] == PROTOCOL_VERSION).all()
+        or not (shared[:, 2:] == shared[0, 2:]).all()
+    ):
         raise ValueError(
             f"Invalid MoE router tensors on EP group for layer {layer.layer_number}: "
             "check group membership, model dimensions, dtypes, mask and backward participation"
@@ -503,40 +543,51 @@ def _decide_moe_mode(layer, probs, votes) -> _Decision:
         raise ValueError(
             f"EP members require different MoE backward participation for layer {layer.layer_number}"
         )
-    plain_safe = bool(same_grads.all())
+    unfused = bool(routes[:, 2].any())
+    if layer.config.moe_permute_fusion and not unfused:
+        # The joint permutation links both backward edges when either needs grad.
+        joint = grads[:, 1:].any(dim=1)
+        plain_safe = bool((joint == joint[0]).all())
+    else:
+        plain_safe = bool(same_grads.all())
+    dispatcher, config = layer.token_dispatcher, layer.config
+    count = None
+    if (
+        getattr(dispatcher, "is_hash_layer", False)
+        and config.moe_expert_capacity_factor is None
+        and not config.moe_router_padding_for_quantization
+    ):
+        missing = int(routes[dispatcher.ep_rank, 1])
+        if missing:
+            count = probs.size(0) * config.moe_router_topk - missing
     if not (switches == switches[0]).all():
-        return _Decision("inconsistent_switch", plain_safe)
-    if not switches[0, 0]:
-        return _Decision("disabled", plain_safe)
-    if shared[0, 1] != PROTOCOL_VERSION:
-        return _Decision("incompatible_te_protocol", plain_safe)
-    if routes[:, 1].any():
-        return _Decision("short_routes", plain_safe)
-    if probs.dtype != torch.float32:
-        return _Decision("router_probabilities_require_fp32", plain_safe)
-    if not eligible.all():
-        return _Decision(_group_reason(reasons, "five_op_peer_rejection"), plain_safe)
-    return _Decision("", plain_safe)
+        reason = "inconsistent_switch"
+    elif not switches[0, 0]:
+        reason = "disabled"
+    elif not (shared[:, 1] == PROTOCOL_VERSION).all():
+        reason = "incompatible_te_protocol"
+    elif routes[:, 1].any():
+        reason = "short_routes"
+    elif probs.dtype != torch.float32:
+        reason = "router_probabilities_require_fp32"
+    elif not eligible.all():
+        reason = _group_reason(reasons, "five_op_peer_rejection")
+    else:
+        reason = ""
+    return _Decision(reason, plain_safe, count, unfused)
 
 
-def _negotiates(layer, x):
+def _negotiates(layer):
     """Only eager all-to-all calls in the NPU adapter take metadata votes."""
     dispatcher = getattr(layer, "token_dispatcher", None)
-    if (
-        not isinstance(dispatcher, MoEAlltoAllTokenDispatcher)
-        or layer.config.cuda_graph_impl != "none"
-        or layer.config.overlap_moe_expert_parallel_comm
-        or dispatcher.ep_group is None
-    ):
-        return False
-    # A bad input on one HCCL rank must still enter the agreement. A CPU
-    # or CUDA process which happens to load the override never enters it.
-    device = getattr(x, "device", torch.device("cpu"))
-    if device.type != "npu" and (
-        not hasattr(torch, "npu") or _vote_device(dispatcher.ep_group, device).type != "npu"
-    ):
-        return False
-    return True
+    # A malformed operand on one EP member must still reach the same vote.
+    return (
+        isinstance(dispatcher, MoEAlltoAllTokenDispatcher)
+        and dispatcher.ep_group is not None
+        and layer.config.cuda_graph_impl == "none"
+        and not layer.config.overlap_moe_expert_parallel_comm
+        and get_platform().platform_name() == "npu"
+    )
 
 
 def _topk_from_routing_map(probs, routing_map, top_k):
@@ -612,7 +663,7 @@ def _run_te_fused_moe(layer, hidden_states, probs, routing_map):
         # A tuple avoids registering original DDP Parameters twice in state_dict.
         try:
             cached = (key, _make_overlap_sequence(layer))
-        except (ImportError, TypeError, ValueError, AttributeError, IndexError) as exc:
+        except _LOCAL_PROBE_ERRORS as exc:
             # The constructor only creates a meta graph. Join the exact vote
             # that peers with cached sequences enter in their Fuser preflight.
             from transformer_engine.pytorch.ep import reject_moe_preflight
@@ -629,13 +680,13 @@ def try_fused_routed_experts(
     self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
 ) -> torch.Tensor | None:
     """Try FusedMoE once. Only a collective refusal before payload can return None."""
-    if not _negotiates(self, hidden_states):
+    if not _negotiates(self):
         return None
     inputs = (self, hidden_states, probs, routing_map)
-    eligible, fields, device = _local_moe_vote(*inputs)
+    eligible, fields, checks = _local_moe_vote(*inputs)
     stage = "selection"
     if not eligible:
-        decision, _ = _agree_moe_mode(*inputs, fields, device)
+        decision, _ = _agree_moe_mode(self, probs, fields, checks)
         reason = decision.reason
     else:
         from transformer_engine.pytorch.ep import MoeOverlapUnsupported, moe_preflight_exchange
@@ -646,7 +697,7 @@ def try_fused_routed_experts(
             nonlocal decision
             if group is not self.token_dispatcher.ep_group:
                 raise RuntimeError("Unexpected MoE preflight group")
-            decision, votes = _agree_moe_mode(*inputs, fields, device, te_fields)
+            decision, votes = _agree_moe_mode(self, probs, fields, checks, te_fields)
             if decision.reason:
                 raise MoeOverlapUnsupported(decision.reason, stage="preflight", collective=True)
             ensure_params_ready((self.experts.linear_fc1.weight, self.experts.linear_fc2.weight))
@@ -671,5 +722,9 @@ def try_fused_routed_experts(
 
     if not decision.plain_backward_safe:
         raise RuntimeError("EP members require different ordinary MoE backward collectives")
+    if decision.num_out_tokens is not None or decision.unfused_permutation:
+        self.token_dispatcher.set_permutation_metadata(
+            routing_map, decision.num_out_tokens, unfused=decision.unfused_permutation
+        )
     _record(self, hidden_states.dtype, "plain", stage, reason)
     return None
