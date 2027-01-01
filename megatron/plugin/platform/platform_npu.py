@@ -223,6 +223,11 @@ class PlatformNPU(PlatformBase):
     def available_memory(self, device_index=None):
         return self.total_memory(device_index) - self.memory_allocated(device_index)
 
+    def free_memory(self, device_index=None):
+        """Read free HBM from the driver, including other processes' allocations."""
+        query = getattr(torch_npu.npu, 'mem_get_info', None)
+        return query(device_index)[0] if callable(query) else None
+
     # Data types
     def is_bf16_supported(self):
         if not torch_npu.npu.is_available():
