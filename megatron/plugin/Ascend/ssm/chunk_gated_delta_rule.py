@@ -12,6 +12,7 @@ Unsupported inputs retain the original FLA path.
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 from functools import lru_cache
 from types import SimpleNamespace
@@ -184,9 +185,37 @@ def normalize_qk(self, x):
     return l2norm(x)
 
 
+def _try_native_gdn(config):
+    """Only opt packed MoE training into automatic native gradients."""
+    mode = os.getenv("MG_ASCEND_GDN_NATIVE", "auto")
+    if mode != "auto":
+        return mode == "1"
+    experts = getattr(config, "num_moe_experts", None)
+    return (
+        getattr(config, "experimental_attention_variant", None) == "gated_delta_net"
+        and type(experts) is int
+        and experts > 0
+    )
+
+
+@lru_cache(maxsize=2)
+def _log_gdn_dispatch(native):
+    logging.getLogger(__name__).info(
+        "[Ascend GDN] %s",
+        "native packed" if native else "preflight declined, using original dispatch",
+    )
+
+
 def gated_delta_rule(self, q, k, v, **kwargs):
     if self.config.deterministic_mode:
         return self.gated_delta_rule(q, k, v, **kwargs)
+    if _try_native_gdn(self.config) and kwargs.get("cu_seqlens") is not None:
+        from .native_packed_gdn import prepare_native
+
+        plan = prepare_native(self, q, k, v, kwargs)
+        _log_gdn_dispatch(plan is not None)
+        if plan is not None:
+            return plan.run(q, k, v, kwargs["g"], kwargs["beta"], kwargs["cu_seqlens"]), None
     return chunk_gated_delta_rule(q, k, v, **kwargs)
 
 

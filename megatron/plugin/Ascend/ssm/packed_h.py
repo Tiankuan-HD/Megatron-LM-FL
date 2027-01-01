@@ -205,8 +205,8 @@ def _supports_rows(k, g, cu_seqlens, chunk_indices, chunk_size, *tensors):
         k.device.type == "npu"
         and k.ndim == 4
         and k.shape[0] == 1
-        and 0 < k.shape[1] <= 65536
-        and k.shape[2:] == (12, 128)
+        and 0 < k.numel() <= torch.iinfo(torch.int32).max
+        and k.shape[3] == 128
         and chunk_size == 64
         and g.shape == k.shape[:3]
         and g.dtype == torch.float32
@@ -216,7 +216,7 @@ def _supports_rows(k, g, cu_seqlens, chunk_indices, chunk_size, *tensors):
         and cu_seqlens.ndim == 1
         and cu_seqlens.numel() > 1
         and cu_seqlens.dtype in (torch.int32, torch.int64)
-        and len(chunk_indices) > 0
+        and 0 < len(chunk_indices) * k.shape[2] * k.shape[3] ** 2 <= torch.iinfo(torch.int32).max
         and all(
             t.shape == k.shape and t.dtype == torch.bfloat16
             and t.device == k.device and t.is_contiguous()
@@ -227,10 +227,12 @@ def _supports_rows(k, g, cu_seqlens, chunk_indices, chunk_size, *tensors):
 
 def _launch_rows(kernel, k, w, g, cu_seqlens, **kwargs):
     # The two independent V tiles share the same packed document offsets.
+    head_dim = k.shape[-1]
+    value_tile = 64
     _launch_fwd_h_kernel(
         kernel,
-        nv_chunks=2,
-        nh_total=(len(cu_seqlens) - 1) * 12,
+        nv_chunks=head_dim // value_tile,
+        nh_total=(len(cu_seqlens) - 1) * k.shape[2],
         kernel_kwargs=dict(
             k=k,
             w=w,
@@ -238,11 +240,11 @@ def _launch_rows(kernel, k, w, g, cu_seqlens, **kwargs):
             cu_seqlens=cu_seqlens,
             chunk_offsets=prepare_chunk_offsets(cu_seqlens, 64),
             T=k.shape[1],
-            H=12,
-            K=128,
-            V=128,
+            H=k.shape[2],
+            K=head_dim,
+            V=head_dim,
             BT=64,
-            BV=64,
+            BV=value_tile,
             V_OFFSET=0,
             NH_OFFSET=0,
             **kwargs,
@@ -257,7 +259,7 @@ def packed_state_forward(*, k, w, u, g, cu_seqlens, chunk_indices, chunk_size):
             k=k, w=w, u=u, g=g, cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices, chunk_size=chunk_size,
         )
-    h = k.new_empty((1, len(chunk_indices), 12, 128, 128))
+    h = k.new_empty((1, len(chunk_indices), k.shape[2], k.shape[3], k.shape[3]))
     values = torch.empty_like(u)
     _launch_rows(_state_rows_fwd, k, w, g, cu_seqlens, h=h, u=u, v_new=values)
     return h, values, None
@@ -270,6 +272,6 @@ def packed_state_backward(*, q, k, w, g, do, dv, scale, cu_seqlens, chunk_indice
             q=q, k=k, w=w, g=g, do=do, dv=dv, h0=None, dht=None, scale=scale,
             cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, chunk_size=chunk_size,
         )
-    dh = k.new_empty((1, len(chunk_indices), 12, 128, 128))
+    dh = k.new_empty((1, len(chunk_indices), k.shape[2], k.shape[3], k.shape[3]))
     _launch_rows(_state_rows_bwd, k, w, g, cu_seqlens, dh=dh, q=q, do=do, dv=dv, scale=scale)
     return dh, None, dv
