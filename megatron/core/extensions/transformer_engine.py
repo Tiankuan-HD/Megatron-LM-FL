@@ -49,7 +49,10 @@ from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.torch_norm import LayerNormInterface
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import (
+    TransformerConfig,
+    _supports_dense_grouped_weight,
+)
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     is_layer_window_attention,
@@ -2023,9 +2026,16 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 tp_size = 1
                 tp_group_for_te = None
 
+            self._adapter_grouped_weight = False  # FlagScale Modify
             if is_te_min_version("2.14.0"):
-                extra_kwargs["single_grouped_weight"] = getattr(
-                    config, "moe_single_grouped_weight", False
+                # An adapter can own the unquantized parent. Ask TE to create the
+                # indexed parameters without enabling its separate grouped layout.
+                single_weight = getattr(config, "moe_single_grouped_weight", False)
+                self._adapter_grouped_weight = single_weight and _supports_dense_grouped_weight(
+                    config
+                )
+                extra_kwargs["single_grouped_weight"] = (
+                    single_weight and not self._adapter_grouped_weight
                 )
                 extra_kwargs["single_grouped_bias"] = getattr(
                     config, "moe_single_grouped_bias", False
@@ -2267,6 +2277,10 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
         def reset_parameters(self, defer_init=False):
             """Re-apply Megatron's parallel attributes to TE's rebuilt parameters."""
+            # TE calls this during construction and again on meta materialization.
+            # Its reset calls the adapter's make_grouped_weights after initialization.
+            if self._adapter_grouped_weight:
+                self.single_grouped_weight = True
             super().reset_parameters(defer_init=defer_init)
             if not defer_init:
                 self._set_parallel_attributes()

@@ -1266,8 +1266,9 @@ class TestTEGroupedMLP:
 
         # Megatron's transfer_to_npu import can replace TE's compatibility hooks.
         apply_patch()
-        monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
-        monkeypatch.setenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "1")
+        # The requested layout must work without enabling TE's separate module path.
+        monkeypatch.delenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", raising=False)
+        monkeypatch.delenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", raising=False)
         return replace(
             self.grouped_mlp.config,
             moe_single_grouped_weight=True,
@@ -1327,6 +1328,9 @@ class TestTEGroupedMLP:
                 else "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM"
             )
             monkeypatch.setenv(flag, "0")
+            rejected = pytest.raises(
+                ValueError, match=f"moe_single_grouped_weight=True conflicts with {flag}"
+            )
         if unsupported == "input_fp32":
             layer = MoELayer(npu_dense_config, self.grouped_mlp.submodules).experts
             with pytest.raises(TypeError, match="requires BF16 or FP16 input"):
@@ -1395,7 +1399,7 @@ class TestTEGroupedMLP:
         expected = (
             nullcontext()
             if change == "backend"
-            else pytest.raises(RuntimeError, match="NPU dense grouped weights require")
+            else pytest.raises(ValueError, match="moe_single_grouped_weight=True conflicts with")
         )
         with policy, expected:
             if meta_init:

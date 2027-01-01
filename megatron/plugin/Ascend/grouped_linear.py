@@ -1,7 +1,9 @@
 """Dense expert-parameter ownership in MG, grouped GEMM execution in TE-FL."""
 
+import logging
 import os
 from dataclasses import replace
+from functools import lru_cache
 from math import prod
 
 import torch
@@ -9,9 +11,16 @@ import torch
 from megatron.plugin.platform import get_platform
 
 
+@lru_cache(maxsize=8)
+def _log_dense_layout(experts, dtype):
+    logging.getLogger(__name__).info(
+        "[Ascend GroupedLinear] dense parent weight, local_experts=%d dtype=%s", experts, dtype
+    )
+
+
 def supports_dense(config):
     """Validate the parameter layout. TE selects the implementation at execution."""
-    return (
+    supported = (
         get_platform().device_name() == "npu"
         and not config.fp8
         and not config.fp4
@@ -22,9 +31,24 @@ def supports_dense(config):
         and not config.delay_wgrad_compute
         and not config.overlap_dispatch_backward_with_experts_wgrad
         and not config.cpu_offloading
-        and int(os.getenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "0")) > 0
-        and bool(int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0")))
     )
+    if not supported:
+        return False
+
+    # The adapter owns a dense Parameter and uses the public split_alignment
+    # op. The generic MLP fuser constructs a different TE op without that API.
+    fuser = getattr(config, "use_transformer_engine_op_fuser", False)
+    for name in ("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM"):
+        value = os.getenv(name)
+        if value is None and not fuser:
+            continue
+        if value != "1":
+            raise ValueError(
+                f"NPU moe_single_grouped_weight=True conflicts with {name}={value!r}. "
+                "Use moe_single_grouped_weight=False for per-expert parameters or leave "
+                "both flags unset with use_transformer_engine_op_fuser=False."
+            )
+    return True
 
 
 def _expert_partition_dim(self):
@@ -56,8 +80,7 @@ def set_parallel_attributes(self):
         and not self.single_grouped_weight
     ):
         raise RuntimeError(
-            "NPU dense grouped weights require NVTE_GROUPED_LINEAR_SINGLE_PARAM=1 "
-            "throughout initialization"
+            "NPU dense grouped weights require a consistent layout throughout initialization"
         )
     TEGroupedLinear._set_parallel_attributes.__wrapped__(self)
     part_dim = _expert_partition_dim(self)
@@ -92,8 +115,7 @@ def make_grouped_weights(self, defer_init=False):
     if not supports_dense(self.config):
         if not (self.config.fp8 or self.config.fp4):
             raise RuntimeError(
-                "NPU dense grouped weights require the configured layout flags "
-                "throughout initialization"
+                "NPU dense grouped weights require a consistent layout throughout initialization"
             )
         return TEGroupedLinear.make_grouped_weights.__wrapped__(self, defer_init)
     if defer_init:
@@ -111,6 +133,7 @@ def make_grouped_weights(self, defer_init=False):
     for i in range(self.num_gemms):
         self.register_parameter(f"weight{i}", None)
     self._mg_dense_grouped_weight = True
+    _log_dense_layout(self.num_gemms, self.weight.dtype)
 
 
 def get_weight_tensors(self):
